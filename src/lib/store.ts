@@ -122,7 +122,8 @@ interface State {
   // actions
   set: (p: Partial<State>) => void;
   setMode: (m: Mode) => void;
-  toast: (text: string, kind?: Toast["kind"], action?: Toast["action"]) => void;
+  /** Shows a toast; returns its id (for dismissToast, e.g. to replace a progress toast with the result). */
+  toast: (text: string, kind?: Toast["kind"], action?: Toast["action"]) => number;
   dismissToast: (id: number) => void;
   upsertComment: (c: Comment) => void;
   removeComment: (id: string) => void;
@@ -216,6 +217,7 @@ export const useStore = create<State>((set, get) => ({
     const id = Date.now() + Math.random();
     set((s) => ({ toasts: [...s.toasts, { id, text, kind, action }] }));
     setTimeout(() => get().dismissToast(id), action ? 8000 : 3500);
+    return id;
   },
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
   upsertComment: (c) =>

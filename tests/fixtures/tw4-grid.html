@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tailwind v4 grid — fixture</title>
+<!--
+  A product grid the way Tailwind CSS v4 writes it: cascade layers, and hover
+  variants as NESTED rules — `&:hover` inside the utility, `@media (hover:hover)`
+  inside that, and group-hover as `&:is(:where(.group):hover *)`. Freezing (or
+  H) while hovering card 3 must keep card 3's amber border and its
+  "Quick Personalize" button, and nothing else.
+-->
+<style>
+@layer theme, base, components, utilities;
+@layer base { *{box-sizing:border-box} body{margin:0;font:15px system-ui,sans-serif;background:#faf8f5} }
+@layer utilities {
+  .grid{display:grid}.grid-cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}.gap-6{gap:1.5rem}.p-8{padding:2rem}
+  .relative{position:relative}.rounded-xl{border-radius:.75rem}.bg-white{background:#fff}.p-3{padding:.75rem}
+  .border-2{border-style:solid;border-width:2px}.border-transparent{border-color:transparent}
+  .h-56{height:14rem}.bg-stone-200{background:#e7e5e4}
+  .opacity-0{opacity:0}.absolute{position:absolute}.inset-x-3{left:.75rem;right:.75rem}.top-48{top:12rem}
+  .hover\:border-amber-600{&:hover{@media (hover:hover){border-color:#d97706}}}
+  .hover\:shadow-lg{&:hover{@media (hover:hover){box-shadow:0 10px 15px -3px rgba(0,0,0,.2)}}}
+  .group-hover\:opacity-100{&:is(:where(.group):hover *){@media (hover:hover){opacity:1}}}
+  .group-hover\:bg-stone-300{&:is(:where(.group):hover *){@media (hover:hover){background:#d6d3d1}}}
+}
+</style>
+</head>
+<body>
+<main class="grid grid-cols-4 gap-6 p-8">
+  <article id="tw-1" class="group relative rounded-xl bg-white p-3 border-2 border-transparent hover:border-amber-600 hover:shadow-lg"><div class="h-56 bg-stone-200 group-hover:bg-stone-300"></div><button class="qp absolute inset-x-3 top-48 opacity-0 group-hover:opacity-100">Quick Personalize</button><h3>Ring 1</h3></article>
+  <article id="tw-2" class="group relative rounded-xl bg-white p-3 border-2 border-transparent hover:border-amber-600 hover:shadow-lg"><div class="h-56 bg-stone-200 group-hover:bg-stone-300"></div><button class="qp absolute inset-x-3 top-48 opacity-0 group-hover:opacity-100">Quick Personalize</button><h3>Ring 2</h3></article>
+  <article id="tw-3" class="group relative rounded-xl bg-white p-3 border-2 border-transparent hover:border-amber-600 hover:shadow-lg"><div class="h-56 bg-stone-200 group-hover:bg-stone-300"></div><button class="qp absolute inset-x-3 top-48 opacity-0 group-hover:opacity-100">Quick Personalize</button><h3>Ring 3</h3></article>
+  <article id="tw-4" class="group relative rounded-xl bg-white p-3 border-2 border-transparent hover:border-amber-600 hover:shadow-lg"><div class="h-56 bg-stone-200 group-hover:bg-stone-300"></div><button class="qp absolute inset-x-3 top-48 opacity-0 group-hover:opacity-100">Quick Personalize</button><h3>Ring 4</h3></article>
+  <article id="tw-5" class="group relative rounded-xl bg-white p-3 border-2 border-transparent hover:border-amber-600 hover:shadow-lg"><div class="h-56 bg-stone-200 group-hover:bg-stone-300"></div><button class="qp absolute inset-x-3 top-48 opacity-0 group-hover:opacity-100">Quick Personalize</button><h3>Ring 5</h3></article>
+  <article id="tw-6" class="group relative rounded-xl bg-white p-3 border-2 border-transparent hover:border-amber-600 hover:shadow-lg"><div class="h-56 bg-stone-200 group-hover:bg-stone-300"></div><button class="qp absolute inset-x-3 top-48 opacity-0 group-hover:opacity-100">Quick Personalize</button><h3>Ring 6</h3></article>
+  <article id="tw-7" class="group relative rounded-xl bg-white p-3 border-2 border-transparent hover:border-amber-600 hover:shadow-lg"><div class="h-56 bg-stone-200 group-hover:bg-stone-300"></div><button class="qp absolute inset-x-3 top-48 opacity-0 group-hover:opacity-100">Quick Personalize</button><h3>Ring 7</h3></article>
+  <article id="tw-8" class="group relative rounded-xl bg-white p-3 border-2 border-transparent hover:border-amber-600 hover:shadow-lg"><div class="h-56 bg-stone-200 group-hover:bg-stone-300"></div><button class="qp absolute inset-x-3 top-48 opacity-0 group-hover:opacity-100">Quick Personalize</button><h3>Ring 8</h3></article>
+</main>
+</body>
+</html>

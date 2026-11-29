@@ -23,6 +23,16 @@ export function proxySrc(url: string, scripts: boolean): string {
   return `/api/proxy?url=${encodeURIComponent(url)}${scripts ? "" : "&js=0"}`;
 }
 
+/**
+ * iframe src for a frozen or uploaded page. The stored copy is cached for a
+ * minute (private, max-age=60) and the review's id never changes, so the
+ * URL carries the snapshot it shows: freezing again (or a teammate's
+ * refreeze) loads the new copy, not the cached one.
+ */
+export function snapshotSrc(review: { id: string; snapshot_path: string | null; updated_at: string }): string {
+  return `/api/snapshot/${review.id}?v=${encodeURIComponent(review.snapshot_path || review.updated_at)}`;
+}
+
 /** the same page: origin and path — a login sends people back with `?from=login`, a hash or a trailing slash */
 function samePage(a: string, b: string): boolean {
   const norm = (u: string) => {
@@ -129,13 +139,15 @@ export function Stage() {
       // The frame moved on its own (a submitted form, a redirect after a
       // login): keep the banner honest. Landing back on the reviewed page —
       // the usual end of a login — brings the comments back.
-      f.onDocument = (url, finalUrl) => {
+      f.onDocument = (url, finalUrl, alreadyLoaded) => {
         landed.current = { url, finalUrl };
         const st = useStore.getState();
         const home = st.review?.url;
         if (!home) return;
-        // a new document is starting: whatever pointed into the old one is stale until it has loaded
-        if (st.frameReady) st.set({ frameReady: false, hover: null, selected: null, measureTarget: null });
+        // a new document is starting: whatever pointed into the old one is
+        // stale until it has loaded — unless this hello is late, from the
+        // document that has loaded already (nothing would mark it ready again)
+        if (st.frameReady && !alreadyLoaded) st.set({ frameReady: false, hover: null, selected: null, measureTarget: null });
         if (samePage(url, home) || samePage(finalUrl, home)) {
           if (st.navigatedAway) st.set({ navigatedAway: null });
           return;
@@ -277,7 +289,7 @@ export function Stage() {
 
   if (!review) return <div className="flex-1 canvas-grid" />;
 
-  const src = review.mode === "live" ? proxySrc(review.url, scripts) : `/api/snapshot/${review.id}`;
+  const src = review.mode === "live" ? proxySrc(review.url, scripts) : snapshotSrc(review);
 
   async function reviewThisPage() {
     if (!navigatedAway) return;

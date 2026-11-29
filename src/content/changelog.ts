@@ -14,6 +14,17 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    date: "2026-11-29",
+    title: "Freeze keeps the hover",
+    tag: "fixed",
+    items: [
+      "Freezing a page (⇧F) no longer fails with “The site returned 404” and a “You've left the reviewed page” banner, and the frozen copy opens at the spot you were scrolled to.",
+      "Press ⇧F (or ⇧P to save a state as a new page) with the pointer on a card or menu and the copy keeps it hovered — styles from the page's :hover rules, Tailwind's included, and menus its scripts opened. The toast tells you when it kept a hover.",
+      "Freezing again right after unfreezing shows the new copy, and unfreezing opens the live page where you were scrolled to.",
+      "A page you clicked through to is no longer frozen under this page's address: the toast offers “Review this page” instead. If you moved to another address inside the site (a link its router handled), ⇧F asks first and “Freeze anyway” goes ahead.",
+    ],
+  },
+  {
     date: "2026-11-24",
     title: "Change the copy of any page",
     tag: "new",

@@ -313,6 +313,8 @@ test("lock hover (H): CSS and JS hover menus stay open while the pointer is else
   await page.mouse.move(j.x, j.y);
   await expect(frame.locator("#js-panel")).toBeVisible();
   await page.keyboard.press("h");
+  // the lock reaches the page asynchronously: let it land before the pointer leaves
+  await expect(page.getByText(/Hover state locked/)).toBeVisible();
   await page.mouse.move(20, 20);
   await page.waitForTimeout(400);
   await expect(frame.locator("#js-panel")).toBeVisible();

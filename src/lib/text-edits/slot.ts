@@ -96,12 +96,33 @@ export function slotNodes(el: Element, b: Bounds): Node[] {
 
 const plain = (b: Bounds) => b.lead.length === 0 && b.trail.length === 0;
 
-/** The slot's HTML. */
+/**
+ * Attributes Redline itself puts on the page's elements for a while — the
+ * hover lock's `data-redline-hover` / `data-redline-focus` above all, which a
+ * Freeze takes on whatever is under the pointer. They are not the page's
+ * copy, so the slot reads the same with or without them: otherwise holding
+ * the hover on an edited block would look like the page re-rendering it, and
+ * the edit would not be put back to the original for the capture.
+ */
+const OWN_ATTR = /^data-redline-/;
+
+function withoutOwnAttrs(box: Element): string {
+  for (const n of Array.from(box.querySelectorAll("*"))) {
+    for (const a of Array.from(n.attributes)) if (OWN_ATTR.test(a.name)) n.removeAttribute(a.name);
+  }
+  return box.innerHTML;
+}
+
+/** The slot's HTML (without Redline's own attributes, see OWN_ATTR). */
 export function readSlot(el: Element, b: Bounds): string {
-  if (plain(b)) return el.innerHTML;
+  if (plain(b)) {
+    const html = el.innerHTML;
+    if (!html.includes("data-redline-")) return html;
+    return withoutOwnAttrs(el.cloneNode(true) as Element);
+  }
   const box = el.ownerDocument.createElement("div");
   for (const n of slotNodes(el, b)) box.appendChild(n.cloneNode(true));
-  return box.innerHTML;
+  return box.innerHTML.includes("data-redline-") ? withoutOwnAttrs(box) : box.innerHTML;
 }
 
 /**

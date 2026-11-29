@@ -21,7 +21,9 @@ export class FrameController {
    * redirect after a login. `url` is what was requested, `finalUrl` where the
    * site answered from.
    */
-  onDocument: ((url: string, finalUrl: string) => void) | null = null;
+  onDocument: ((url: string, finalUrl: string, alreadyLoaded: boolean) => void) | null = null;
+  /** the document handleLoad last marked ready */
+  private readyDoc: Document | null = null;
   /** the frame landed on a document we can't reach (another origin, e.g. a site that sent itself home after a login) */
   onEscaped: (() => void) | null = null;
   /** overlay elements that must move with the page (translated by -scroll) */
@@ -39,7 +41,7 @@ export class FrameController {
       if (!d || !d.__redline) return;
       if (e.source !== iframe.contentWindow) return;
       if (d.type === "navigate") this.onNavigate?.(d.url, Boolean(d.newTab || d.popup));
-      if (d.type === "bridge-hello") this.onDocument?.(String(d.url || ""), String(d.finalUrl || d.url || ""));
+      if (d.type === "bridge-hello") this.onDocument?.(String(d.url || ""), String(d.finalUrl || d.url || ""), this.isReadyDocument());
       if (d.type === "crashed") this.onCrashed?.(String(d.reason || ""));
       if (d.type === "hover-locked") {
         useStore.getState().set({ hoverLocked: true });
@@ -56,6 +58,18 @@ export class FrameController {
     if (doc?.readyState === "complete" && root && (root.hasAttribute("data-redline") || root.hasAttribute("data-redline-error"))) {
       this.handleLoad();
     }
+  }
+
+  /**
+   * Whether a bridge hello comes from the document already marked ready. A
+   * small or cached page can fire its load event (handleLoad) before its
+   * hello is delivered; that late hello is not "a new document is starting".
+   * Every navigation brings a new Document object, so identity is enough —
+   * also for frozen copies stored with an older bridge.
+   */
+  private isReadyDocument(): boolean {
+    const doc = this.doc;
+    return Boolean(doc && doc === this.readyDoc && doc.readyState === "complete");
   }
 
   detach() {
@@ -96,6 +110,9 @@ export class FrameController {
       }
     });
     this.docCleanup = [];
+    // the outgoing document's debounced layout report must not run against the next one
+    clearTimeout(this.mutationTimer);
+    this.readyDoc = null;
   }
 
   private handleLoad() {
@@ -107,6 +124,8 @@ export class FrameController {
       // A window we can't look into is a cross-origin document: the page left
       // the proxy (a browser without the Navigation API let a post-login
       // `location.href = "https://site/…"` through). The host brings it back.
+      // a scroll meant for the frozen copy is not for whatever loaded instead
+      this.pendingScroll = null;
       if (this.iframe?.contentWindow && this.onEscaped) {
         this.onEscaped();
         return;
@@ -114,10 +133,15 @@ export class FrameController {
       st.set({ frameReady: false, frameError: "The page could not be accessed." });
       return;
     }
-    if (doc.documentElement.getAttribute("data-redline-error")) {
+    if (doc.documentElement?.getAttribute("data-redline-error")) {
+      this.pendingScroll = null;
       st.set({ frameReady: false, frameError: doc.title || "The page could not be loaded." });
       return;
     }
+    const restore = this.pendingScroll;
+    this.pendingScroll = null;
+    if (restore) win.scrollTo(restore.x, restore.y);
+    this.readyDoc = doc;
     st.set({ frameReady: true, frameError: null, hoverLocked: false, scroll: { x: win.scrollX, y: win.scrollY } });
     this.reportSize();
 
@@ -282,23 +306,90 @@ export class FrameController {
     win.scrollTo({ top: Math.max(0, y - vh / 2), left: x != null ? Math.max(0, x - win.innerWidth / 2) : win.scrollX, behavior: "smooth" });
   }
 
+  /** The bridge's synchronous hooks in the document now in the frame (see bridge.ts), if it has them. */
+  private get hooks(): BridgeHooks | null {
+    try {
+      return (this.win as (Window & { __redline?: BridgeHooks }) | null)?.__redline ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Holds the page's current hover/focus state (the card or menu under the
+   * pointer) for a capture, without the "hover locked" banner — or keeps an
+   * H lock already in place. Says how many of the page's :hover and
+   * :focus-within rules apply to what is held (hover 0 = nothing looks
+   * hovered) and whether this call took the hold: release it only then.
+   */
+  holdHover(): HoverHold {
+    try {
+      const h = this.hooks?.holdHover?.();
+      if (h) return h;
+    } catch {
+      /* the document is gone */
+    }
+    return { hover: 0, focus: 0, took: false };
+  }
+
+  releaseHover() {
+    try {
+      this.hooks?.releaseHover?.();
+    } catch {
+      /* the document is gone */
+    }
+  }
+
+  /**
+   * The path the reviewer has moved to inside the document now in the frame
+   * (a router link they clicked: pushState onto another path), or null while
+   * it still shows the page it loaded as. The site moving its own address
+   * (a canonical path or locale prefix on boot) doesn't count; see bridge.ts.
+   */
+  movedTo(): string | null {
+    try {
+      return this.hooks?.movedTo?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Scroll position to restore once the next document has loaded (a page frozen halfway down opens there). */
+  private pendingScroll: { x: number; y: number } | null = null;
+  scrollAfterLoad(pos: { x: number; y: number }) {
+    this.pendingScroll = pos;
+  }
+
   /** Scroll all the way down (and back) so lazy content renders before a freeze. */
   async warmUp() {
     const win = this.win;
     const doc = this.doc;
     if (!win || !doc) return;
-    const start = win.scrollY;
+    const start = { x: win.scrollX, y: win.scrollY };
     const step = Math.max(400, win.innerHeight * 0.8);
     let y = 0;
-    const max = () => doc.documentElement.scrollHeight;
+    const max = () => doc.documentElement?.scrollHeight ?? 0;
     while (y < max() && y < 60000) {
-      win.scrollTo(0, y);
+      win.scrollTo(start.x, y);
       await new Promise((r) => setTimeout(r, 90));
       y += step;
     }
-    win.scrollTo(0, start);
+    win.scrollTo(start.x, start.y);
     await new Promise((r) => setTimeout(r, 200));
   }
+}
+
+/** What the bridge's holdHover reports (see bridge.ts). */
+export interface HoverHold {
+  hover: number;
+  focus: number;
+  took: boolean;
+}
+
+interface BridgeHooks {
+  holdHover?: () => HoverHold;
+  releaseHover?: () => void;
+  movedTo?: () => string | null;
 }
 
 let singleton: FrameController | null = null;

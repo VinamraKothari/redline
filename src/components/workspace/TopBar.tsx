@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { Camera, ChevronDown, Code2, GitCompareArrows, KeyRound, LogOut, Maximize2, Minus, Monitor, Plus, Share2, Smartphone, Snowflake, Sun, Tablet, RotateCw } from "lucide-react";
 import { Logo } from "@/components/Logo";
 import { AccountMenu } from "@/components/home/AccountMenu";
@@ -22,6 +23,7 @@ import { RealtimeContext } from "./Workspace";
 const KIND_ICON = { desktop: Monitor, tablet: Tablet, mobile: Smartphone } as const;
 
 export function TopBar() {
+  const router = useRouter();
   const review = useStore((s) => s.review);
   const viewport = useStore((s) => s.viewport);
   const zoom = useStore((s) => s.zoom);
@@ -35,6 +37,32 @@ export function TopBar() {
   const [captureState, setCaptureState] = useState(false);
   const [figmaOpen, setFigmaOpen] = useState(false);
   const [freezing, setFreezing] = useState(false);
+  /** a freeze or unfreeze is under way: the keyboard path has no disabled button to stop a second ⇧F */
+  const freezeBusy = useRef(false);
+  /** ⇧P took a hold of the page's hover when the dialog opened (released when it closes) */
+  const captureHold = useRef(false);
+  const captureOpen = useRef(false);
+  captureOpen.current = captureState;
+
+  /**
+   * Open or close "Save this state as a new page". From the keyboard (⇧P)
+   * the pointer is still on the page as the dialog opens: hold what it
+   * hovers before the dialog covers the page, so the saved state has the
+   * open menu or hovered card; let go when the dialog closes. (The toolbar
+   * button has the pointer on itself — nothing on the page is hovered.)
+   */
+  function setCapture(open: boolean, fromKeyboard = false) {
+    const f = frame();
+    if (open && fromKeyboard && !captureHold.current) {
+      const st = useStore.getState();
+      if (st.frameReady && !st.navigatedAway) captureHold.current = f.holdHover().took;
+    }
+    if (!open && captureHold.current) {
+      captureHold.current = false;
+      f.releaseHover();
+    }
+    setCaptureState(open);
+  }
 
   const vp = VIEWPORTS.find((v) => v.width === viewport);
   const VpIcon = vp ? KIND_ICON[vp.kind] : Monitor;
@@ -51,7 +79,7 @@ export function TopBar() {
   // keyboard shortcuts dispatch these (see useShortcuts)
   useEffect(() => {
     const share = () => setShare((o) => !o);
-    const capture = () => setCaptureState((o) => !o);
+    const capture = () => setCapture(!captureOpen.current, true);
     const figma = () => setFigmaOpen((o) => !o);
     const freeze = () => void toggleFreeze();
     const scriptsToggle = () => {
@@ -74,33 +102,110 @@ export function TopBar() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [review?.id, review?.mode]);
 
-  async function toggleFreeze() {
-    if (!review) return;
-    const st = useStore.getState();
-    if (review.mode === "frozen") {
-      try {
-        const { review: r } = await api.patchReview(review.id, { mode: "live" });
-        set({ review: r });
-        RealtimeContext.current?.announceReview();
-        st.toast("Back to the live page.", "success");
-      } catch (e) {
-        st.toast((e as Error).message, "error");
-      }
-      return;
-    }
-    const doc = frame().doc;
-    if (!doc) return st.toast("The page hasn't loaded yet.", "error");
-    setFreezing(true);
+  /** `anyway`: the reviewer saw the "address changed" warning and freezes all the same. */
+  async function toggleFreeze(anyway = false) {
+    if (!review || review.mode === "upload" || freezeBusy.current) return;
+    freezeBusy.current = true;
     try {
-      st.toast("Capturing the page…");
-      await frame().warmUp();
-      // copy edits stay in Redline: the frozen page is the site's own copy
-      const html = withOriginal(() => serializeDocument(doc, review.url));
-      const { review: r } = await api.freeze(review.id, html);
+      if (review.mode === "frozen") await unfreeze(review.id);
+      else await freezeHere(review.id, review.url, anyway);
+    } finally {
+      freezeBusy.current = false;
+    }
+  }
+
+  /** The frame is about to swap documents: nothing may read the outgoing one as the next (see CommentLayer's page width). */
+  const leaveFrame = () => set({ frameReady: false, hover: null, selected: null, measureTarget: null });
+
+  async function unfreeze(id: string) {
+    const st = useStore.getState();
+    const f = frame();
+    // the live page opens where the frozen copy was scrolled to, as a freeze does the other way round
+    const scroll = { x: f.win?.scrollX ?? 0, y: f.win?.scrollY ?? 0 };
+    try {
+      const { review: r } = await api.patchReview(id, { mode: "live" });
+      f.scrollAfterLoad(scroll);
+      leaveFrame();
       set({ review: r });
       RealtimeContext.current?.announceReview();
-      st.toast("Frozen. Everyone now sees this exact version.", "success");
+      st.toast("Back to the live page.", "success");
     } catch (e) {
+      st.toast((e as Error).message, "error");
+    }
+  }
+
+  /** "Review this page" from the refusal toast: the same as the banner's button (Stage). */
+  async function reviewPage(target: string) {
+    const st = useStore.getState();
+    if (!st.review?.project_id) return;
+    try {
+      const { review: r } = await api.createReview({ project_id: st.review.project_id, url: target, viewport: st.viewport });
+      router.push(`/r/${r.id}`);
+    } catch (e) {
+      st.toast((e as Error).message, "error");
+    }
+  }
+
+  async function freezeHere(id: string, url: string, anyway: boolean) {
+    const st = useStore.getState();
+    const f = frame();
+    // The review's address stays the same when it's frozen, so freezing a
+    // page the reviewer clicked through to would file it under the wrong
+    // one. That is another document (the banner says so): refuse.
+    const away = st.navigatedAway;
+    if (away) {
+      st.toast("You've clicked through to another page. Go Back to freeze this one, or use “Review this page” to freeze that one.", "error", {
+        label: "Review this page",
+        onClick: () => void reviewPage(away),
+      });
+      return;
+    }
+    // Moved inside the same document by the site's router after the
+    // reviewer clicked something: likely another page, but the signal is
+    // softer — ask, and let them freeze it anyway.
+    const moved = st.frameReady && !anyway ? f.movedTo() : null;
+    if (moved) {
+      st.toast(`This page's address changed to ${moved} since it loaded. Freeze it anyway, or press R to reload the reviewed page first.`, "info", {
+        label: "Freeze anyway",
+        onClick: () => void toggleFreeze(true),
+      });
+      return;
+    }
+    const doc = f.doc;
+    if (!doc || !st.frameReady) {
+      st.toast("The page hasn't loaded yet.", "error");
+      return;
+    }
+    setFreezing(true);
+    // Freeze what the reviewer sees: hold the hovered card, open menu or
+    // focused field before warmUp scrolls the page (which would move the
+    // pointer's target) — or keep the H lock already in place.
+    const held = f.holdHover();
+    const scroll = { x: f.win?.scrollX ?? 0, y: f.win?.scrollY ?? 0 };
+    const capturing = st.toast("Capturing the page…");
+    let html: string;
+    try {
+      await f.warmUp();
+      // copy edits stay in Redline: the frozen page is the site's own copy
+      html = withOriginal(() => serializeDocument(doc, url));
+    } catch (e) {
+      setFreezing(false);
+      st.dismissToast(capturing);
+      st.toast((e as Error).message, "error");
+      return;
+    } finally {
+      if (held.took) f.releaseHover();
+    }
+    try {
+      const { review: r } = await api.freeze(id, html);
+      f.scrollAfterLoad(scroll);
+      leaveFrame();
+      set({ review: r });
+      RealtimeContext.current?.announceReview();
+      st.dismissToast(capturing);
+      st.toast(held.hover > 0 ? "Frozen with what you were hovering. Everyone now sees this exact version." : "Frozen. Everyone now sees this exact version.", "success");
+    } catch (e) {
+      st.dismissToast(capturing);
       st.toast((e as Error).message, "error");
     } finally {
       setFreezing(false);
@@ -230,7 +335,7 @@ export function TopBar() {
 
       {!viewOnly && review && review.mode !== "upload" && (
         <Tip label={review.mode === "frozen" ? "Unfreeze — go back to the live page" : "Freeze — capture this exact version for everyone"} kbd="⇧F" side="bottom">
-          <IconButton className="max-sm:hidden" onClick={toggleFreeze} disabled={freezing} active={review.mode === "frozen"}>
+          <IconButton className="max-sm:hidden" onClick={() => void toggleFreeze()} disabled={freezing} active={review.mode === "frozen"}>
             {review.mode === "frozen" ? <Sun size={15} /> : <Snowflake size={15} />}
           </IconButton>
         </Tip>
@@ -246,7 +351,7 @@ export function TopBar() {
 
       {!viewOnly && review && (
         <Tip label="Save this state as a new page — open drawer, dialog or locked menu, kept for everyone" kbd="⇧P" side="bottom">
-          <IconButton className="max-sm:hidden" onClick={() => setCaptureState(true)} aria-label="Save this state as a new page">
+          <IconButton className="max-sm:hidden" onClick={() => setCapture(true)} aria-label="Save this state as a new page">
             <Camera size={15} />
           </IconButton>
         </Tip>
@@ -264,7 +369,7 @@ export function TopBar() {
         </Button>
       </Tip>
       <ShareDialog open={share} onOpenChange={setShare} />
-      <CaptureStateDialog open={captureState} onOpenChange={setCaptureState} />
+      <CaptureStateDialog open={captureState} onOpenChange={(o) => setCapture(o)} />
       <FigmaCompareDialog open={figmaOpen} onOpenChange={setFigmaOpen} />
       <div className="ml-1">
         <AccountMenu size={26} />

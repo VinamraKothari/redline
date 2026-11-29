@@ -5,7 +5,7 @@
  *
  * Built to /public/bridge.js by `npm run build:bridge` (esbuild, IIFE).
  */
-import { isOwnPath, isProxyMachinery } from "../lib/proxy/own-paths";
+import { isFrameAddress, isOwnPath, isProxyMachinery } from "../lib/proxy/own-paths";
 
 (() => {
   const w = window as Window & { __redline?: unknown };
@@ -56,6 +56,62 @@ import { isOwnPath, isProxyMachinery } from "../lib/proxy/own-paths";
   } catch {
     /* ignore */
   }
+  // ── Same-document moves ──────────────────────────────────────────────────
+  // Freezing files the page under the review's address, so the host asks
+  // first when the reviewer has moved to another page inside this document
+  // (a router link: pushState). Sites also move their own address with no
+  // one asking — a canonical path or locale prefix on boot, mostly with
+  // replaceState, sometimes pushState — and that is still the same page. So
+  // only a push to another path AFTER the reviewer's first input in this
+  // document counts; everything else just moves the baseline along.
+  const normPath = (p: string): string => {
+    let x = p;
+    try {
+      x = decodeURIComponent(p);
+    } catch {
+      /* a malformed escape: compare as it is */
+    }
+    return x.replace(/\/(?:index\.html?)?$/i, "") || "/";
+  };
+  const pathOf = (u: string | URL | null | undefined): string | null => {
+    if (u == null) return null;
+    try {
+      return new URL(String(u), location.href).pathname;
+    } catch {
+      return null;
+    }
+  };
+  let basePath = location.pathname;
+  let pushedAway = false;
+  let touched = false;
+  const firstInput = () => {
+    touched = true;
+    window.removeEventListener("pointerdown", firstInput, true);
+    window.removeEventListener("keydown", firstInput, true);
+  };
+  window.addEventListener("pointerdown", firstInput, true);
+  window.addEventListener("keydown", firstInput, true);
+  const nativePush = history.pushState;
+  const nativeReplace = history.replaceState;
+  history.pushState = function (this: History, data: unknown, unused: string, url?: string | URL | null) {
+    const before = location.pathname;
+    const r = nativePush.call(this, data, unused, url);
+    const after = pathOf(url) ?? before;
+    if (normPath(after) !== normPath(before)) {
+      if (touched) pushedAway = true;
+      else basePath = location.pathname;
+    }
+    return r;
+  };
+  history.replaceState = function (this: History, data: unknown, unused: string, url?: string | URL | null) {
+    const r = nativeReplace.call(this, data, unused, url);
+    // a replace is the page settling on its own address, not a move — unless the reviewer already moved away
+    if (!pushedAway) basePath = location.pathname;
+    return r;
+  };
+  /** Where the reviewer has moved to inside this document (a path), or null while it still shows the page it loaded as. */
+  const movedTo = (): string | null => (pushedAway && normPath(location.pathname) !== normPath(basePath) ? location.pathname : null);
+
   /** Absolute site URL for a request, or null if it should be left alone. */
   const siteUrlFor = (raw: string): string | null => {
     let u: URL;
@@ -234,7 +290,15 @@ import { isOwnPath, isProxyMachinery } from "../lib/proxy/own-paths";
       // its action as a GET here would drop the fields (the password).
       if (!e.cancelable || e.destination.sameDocument || e.navigationType === "traverse" || e.hashChange || e.downloadRequest || e.formData) return;
       // A path on our origin is the site's own path (see the replaceState
-      // above); the proxy and the bridge itself stay as they are.
+      // above); Redline's own frame addresses stay as they are — above all
+      // the host moving this frame to /api/snapshot/… when the page is
+      // frozen, which also fires here while this document is still alive.
+      try {
+        const d = new URL(e.destination.url);
+        if (d.origin === appOrigin && isFrameAddress(d.pathname)) return;
+      } catch {
+        return;
+      }
       const target = siteUrlFor(e.destination.url);
       if (!target) return;
       e.preventDefault();
@@ -259,27 +323,115 @@ import { isOwnPath, isProxyMachinery } from "../lib/proxy/own-paths";
   };
   BLOCKED.forEach((t) => window.addEventListener(t, swallow, true));
 
+  /** Selectors of the cloned rules, to tell whether the held hover changes how anything looks. */
+  let hoverSelectors: string[] = [];
+  // `:hover` itself, not the escaped colon of a class name (Tailwind's `.md\:hover\:bg-x`)
+  const HOVER_RE = /(?<!\\):hover(?![\w-])/g;
+  const FOCUS_RE = /(?<!\\):focus-within(?![\w-])/g;
+  const mentionsHover = (sel: string) => /(?<!\\):(?:hover|focus-within)(?![\w-])/.test(sel);
+  const swapHover = (sel: string) => sel.replace(HOVER_RE, `[${HOVER_ATTR}]`).replace(FOCUS_RE, `[${FOCUS_ATTR}]`);
+
+  /** Split a selector list at its top-level commas (not those inside :is(…), [attr="a,b"] or strings). */
+  const splitList = (sel: string): string[] => {
+    const out: string[] = [];
+    let depth = 0;
+    let quote = "";
+    let cur = "";
+    for (let i = 0; i < sel.length; i++) {
+      const c = sel[i];
+      if (c === "\\") {
+        cur += c + (sel[i + 1] ?? "");
+        i++;
+        continue;
+      }
+      if (quote) {
+        cur += c;
+        if (c === quote) quote = "";
+        continue;
+      }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === "(" || c === "[") depth++;
+      else if (c === ")" || c === "]") depth--;
+      else if (c === "," && depth === 0) {
+        out.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += c;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  };
+
+  /**
+   * The full selector of a nested style rule (`.card { &:hover { … } }`):
+   * `&` stands for the parent — as `:is(parent)` when that is a list or has
+   * combinators — and a nested selector without `&` is relative to it.
+   */
+  const nestSelector = (sel: string, parent: string | null): string => {
+    if (parent === null) return sel;
+    const p = /[\s>+~,]/.test(parent) ? `:is(${parent})` : parent;
+    return splitList(sel)
+      .map((part) => (/(?<!\\)&/.test(part) ? part.replace(/(?<!\\)&/g, p) : `${p} ${part}`))
+      .join(", ");
+  };
+
+  /**
+   * Every stylesheet rule that mentions :hover / :focus-within, cloned to
+   * match the lock's attributes — nested rules included (Tailwind v4 writes
+   * `.hover\:x{&:hover{@media (hover:hover){…}}}`), inside the same @media,
+   * @supports, @container, @scope and @layer as the original so it wins and
+   * loses exactly where the real hover would.
+   */
   const cloneHoverRules = (): string => {
     const out: string[] = [];
-    const walk = (rules: CSSRuleList, wrap: (css: string) => string) => {
+    hoverSelectors = [];
+    const emit = (sel: string, style: CSSStyleDeclaration, wrap: (css: string) => string) => {
+      if (!style.length || !mentionsHover(sel)) return;
+      const next = swapHover(sel);
+      out.push(wrap(`${next}{${style.cssText}}`));
+      hoverSelectors.push(next);
+    };
+    const walk = (rules: CSSRuleList, parent: string | null, wrap: (css: string) => string) => {
       for (const rule of Array.from(rules)) {
+        const kind = rule.constructor.name;
         if (rule instanceof CSSStyleRule) {
-          const sel = rule.selectorText;
-          if (!sel || !/:hover|:focus-within/.test(sel)) continue;
-          const next = sel.replace(/:hover/g, `[${HOVER_ATTR}]`).replace(/:focus-within/g, `[${FOCUS_ATTR}]`);
-          out.push(wrap(`${next}{${rule.style.cssText}}`));
+          if (!rule.selectorText) continue;
+          const sel = nestSelector(rule.selectorText, parent);
+          emit(sel, rule.style, wrap);
+          if (rule.cssRules?.length) walk(rule.cssRules, sel, wrap);
+        } else if (kind === "CSSNestedDeclarations") {
+          // declarations after (or inside an @media within) a nested rule belong to the parent selector
+          if (parent !== null) emit(parent, (rule as CSSRule & { style: CSSStyleDeclaration }).style, wrap);
         } else if (rule instanceof CSSMediaRule) {
-          walk(rule.cssRules, (css) => wrap(`@media ${rule.conditionText}{${css}}`));
+          walk(rule.cssRules, parent, (css) => wrap(`@media ${rule.conditionText}{${css}}`));
         } else if (rule instanceof CSSSupportsRule) {
-          walk(rule.cssRules, (css) => wrap(`@supports ${rule.conditionText}{${css}}`));
-        } else if ("cssRules" in rule && (rule as CSSGroupingRule).cssRules && rule.constructor.name === "CSSLayerBlockRule") {
-          walk((rule as CSSGroupingRule).cssRules, wrap);
+          walk(rule.cssRules, parent, (css) => wrap(`@supports ${rule.conditionText}{${css}}`));
+        } else if (kind === "CSSContainerRule") {
+          walk((rule as CSSGroupingRule).cssRules, parent, (css) => wrap(`@container ${(rule as CSSGroupingRule & { conditionText: string }).conditionText}{${css}}`));
+        } else if (kind === "CSSLayerBlockRule") {
+          // a named layer can be added to (and keeps the cascade); an anonymous one can't be re-entered
+          const name = (rule as CSSGroupingRule & { name: string }).name;
+          walk((rule as CSSGroupingRule).cssRules, parent, name ? (css) => wrap(`@layer ${name}{${css}}`) : wrap);
+        } else if (kind === "CSSScopeRule") {
+          const r = rule as CSSGroupingRule & { start: string | null; end: string | null };
+          const prelude = `${r.start ? `(${r.start})` : ""}${r.end ? ` to (${r.end})` : ""}`;
+          walk(r.cssRules, null, (css) => wrap(`@scope ${prelude}{${css}}`));
+        } else if (rule instanceof CSSImportRule) {
+          try {
+            const media = rule.media?.mediaText;
+            if (rule.styleSheet) walk(rule.styleSheet.cssRules, parent, media ? (css) => wrap(`@media ${media}{${css}}`) : wrap);
+          } catch {
+            /* cross-origin import */
+          }
         }
       }
     };
     for (const sheet of Array.from(document.styleSheets)) {
+      // our own lock (and one a frozen copy has baked in) holds no :hover rules
+      if ((sheet.ownerNode as Element | null)?.hasAttribute?.("data-redline-hover-lock")) continue;
       try {
-        walk(sheet.cssRules, (css) => css);
+        walk(sheet.cssRules, null, (css) => css);
       } catch {
         /* cross-origin sheet */
       }
@@ -287,28 +439,79 @@ import { isOwnPath, isProxyMachinery } from "../lib/proxy/own-paths";
     return out.join("\n");
   };
 
-  const lockHover = () => {
+  /**
+   * How many of the page's own :hover and :focus-within rules apply to what
+   * is held right now — 0 hover when the pointer merely rests on plain text,
+   * so the host only says "with what you were hovering" when something
+   * actually looks different. (JS-driven menus are in the DOM already and
+   * need no rule.)
+   */
+  const styledCounts = (): { hover: number; focus: number } => {
+    let hover = 0;
+    let focus = 0;
+    for (const sel of hoverSelectors) {
+      // pseudo-elements can't be queried; the element they hang on can
+      const q = sel.replace(/::?(?:before|after|placeholder|marker|selection|first-line|first-letter|backdrop)\b/g, "");
+      try {
+        if (!document.querySelector(q)) continue;
+        if (q.includes(`[${HOVER_ATTR}]`)) hover++;
+        if (q.includes(`[${FOCUS_ATTR}]`)) focus++;
+      } catch {
+        /* a selector this browser can't query */
+      }
+    }
+    return { hover, focus };
+  };
+
+  /**
+   * The attributes this lock put on (and only those come off again): a
+   * frozen copy carries the hover it was frozen with as the same
+   * attributes, and H, H again in it must leave that alone.
+   */
+  let lockMarks: Array<[Element, string]> = [];
+  // `quiet` is the host capturing the page (Freeze, a saved state): it holds
+  // the hover for a moment without the "Hover state locked" banner the H key shows.
+  const lockHover = (quiet = false) => {
     if (hoverLocked) return;
     hoverLocked = true;
-    document.querySelectorAll(":hover").forEach((el) => el.setAttribute(HOVER_ATTR, ""));
-    document.querySelectorAll(":focus-within").forEach((el) => el.setAttribute(FOCUS_ATTR, ""));
+    lockMarks = [];
+    const mark = (el: Element, attr: string) => {
+      if (el.hasAttribute(attr)) return;
+      el.setAttribute(attr, "");
+      lockMarks.push([el, attr]);
+    };
+    document.querySelectorAll(":hover").forEach((el) => mark(el, HOVER_ATTR));
+    document.querySelectorAll(":focus-within").forEach((el) => mark(el, FOCUS_ATTR));
     hoverStyle = document.createElement("style");
     hoverStyle.setAttribute("data-redline-hover-lock", "1");
     hoverStyle.textContent = cloneHoverRules();
     document.head.appendChild(hoverStyle);
-    post({ type: "hover-locked", count: document.querySelectorAll(`[${HOVER_ATTR}]`).length });
+    if (!quiet) post({ type: "hover-locked", count: lockMarks.filter(([, a]) => a === HOVER_ATTR).length });
   };
-  const unlockHover = () => {
+  const unlockHover = (quiet = false) => {
     if (!hoverLocked) return;
     hoverLocked = false;
     hoverStyle?.remove();
     hoverStyle = null;
-    document.querySelectorAll(`[${HOVER_ATTR}],[${FOCUS_ATTR}]`).forEach((el) => {
-      el.removeAttribute(HOVER_ATTR);
-      el.removeAttribute(FOCUS_ATTR);
-    });
-    post({ type: "hover-unlocked" });
+    for (const [el, attr] of lockMarks) el.removeAttribute(attr);
+    lockMarks = [];
+    if (!quiet) post({ type: "hover-unlocked" });
   };
+  // Synchronous hooks for the host (same origin): Freeze holds whatever the
+  // pointer is on while it scrolls the page to load lazy images and
+  // serializes it, so the frozen copy shows the hovered card, menu or button
+  // exactly as the reviewer saw it. holdHover says how many hover and focus
+  // rules the hold (or an H lock already in place) keeps in effect, and
+  // whether it took the hold itself — only then does the host release it.
+  Object.assign(w.__redline as object, {
+    holdHover: (): { hover: number; focus: number; took: boolean } => {
+      const took = !hoverLocked;
+      lockHover(true);
+      return { ...styledCounts(), took };
+    },
+    releaseHover: (): void => unlockHover(true),
+    movedTo,
+  });
   window.addEventListener("message", (e) => {
     if (e.source !== window.parent) return;
     const d = e.data as { __redline?: boolean; type?: string } | null;

@@ -138,7 +138,7 @@ export function CommentLayer({ geom }: { geom: StageGeom }) {
   // the page's width in page pixels (wider than the viewport when it scrolls sideways)
   const pageWidth = useMemo(() => {
     void layoutTick;
-    return Math.max(viewport, frame().doc?.documentElement.scrollWidth ?? 0);
+    return Math.max(viewport, frame().doc?.documentElement?.scrollWidth ?? 0);
   }, [viewport, layoutTick]);
   /** The box for a pin anchored at (x, y), nudged inside the page at its edges. */
   const boxAt = (x: number, y: number) => {

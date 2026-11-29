@@ -1,0 +1,11 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Router push — fixture</title></head><body>
+<!-- a client router: clicking a product moves to its page in the same document (router.push → history.pushState) -->
+<h1>All products</h1><p>Rings, necklaces and earrings, made to order in our workshop — the product listing a shop shows on this page.</p>
+<button id="to-product" type="button">Solitaire ring</button>
+<script>
+  document.getElementById("to-product").addEventListener("click", function () {
+    history.pushState({}, "", "/products/42");
+    document.querySelector("h1").textContent = "Solitaire ring";
+  });
+</script>
+</body></html>

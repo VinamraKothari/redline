@@ -1,0 +1,5 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Boot replace — fixture</title></head><body>
+<!-- a storefront whose router moves the address to its canonical path after hydration (history.replaceState, 300 ms after load) -->
+<h1>All products</h1><p>Rings, necklaces and earrings, made to order in our workshop — the product listing a shop shows on this page.</p>
+<script>setTimeout(function () { history.replaceState(null, "", "/collections/all"); }, 300);</script>
+</body></html>

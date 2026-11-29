@@ -52,6 +52,16 @@ export function Workspace({
       textEditStatus: {},
       textView: "edited",
       textFlash: null,
+      // what belonged to the previous page's frame: "Review this page" from a
+      // page that failed to load must not bring along its "You've left" banner
+      navigatedAway: null,
+      loginPage: false,
+      frameError: null,
+      hoverLocked: false,
+      hover: null,
+      selected: null,
+      measureTarget: null,
+      draft: null,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initial.id]);

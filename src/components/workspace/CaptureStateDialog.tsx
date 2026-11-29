@@ -12,15 +12,16 @@ import { useStore } from "@/lib/store";
 
 /**
  * "Save this state as a new page": snapshots the page exactly as it is right
- * now — open drawer, dialog, expanded accordion, locked hover menu — into a
- * new, frozen page of the same project. Everyone who opens that page sees
- * that state, and comments anchor to it permanently.
+ * now — open drawer, dialog, expanded accordion, hovered menu or card — into
+ * a new, frozen page of the same project. Everyone who opens that page sees
+ * that state, and comments anchor to it permanently. Opened with ⇧P, the
+ * host holds the page's hover while the dialog is open (TopBar), so what was
+ * under the pointer is in the capture.
  */
 export function CaptureStateDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   const router = useRouter();
   const review = useStore((s) => s.review);
   const viewport = useStore((s) => s.viewport);
-  const hoverLocked = useStore((s) => s.hoverLocked);
   const toast = useStore((s) => s.toast);
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
@@ -62,7 +63,7 @@ export function CaptureStateDialog({ open, onOpenChange }: { open: boolean; onOp
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         title="Save this state as a new page"
-        description="Captures the page exactly as it looks right now — an open drawer, dialog, accordion or a locked hover menu — as a frozen page in this project. Everyone who opens it sees that state; comments stay anchored to it."
+        description="Captures the page exactly as it looks right now — an open drawer, dialog, accordion or a hovered menu — as a frozen page in this project. Everyone who opens it sees that state; comments stay anchored to it."
         width={460}
       >
         <form onSubmit={capture} className="flex flex-col gap-3">
@@ -71,7 +72,7 @@ export function CaptureStateDialog({ open, onOpenChange }: { open: boolean; onOp
             <Input autoFocus value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} aria-label="State page name" />
           </label>
           <ul className="list-disc space-y-1 pl-4 text-[11.5px] text-ink-3">
-            <li>Open the overlay or sidebar first (Browse mode, V), then save. {hoverLocked ? "The locked hover state is included." : "Hover menus: lock them with H before saving."}</li>
+            <li>Open the overlay or sidebar first (Browse mode, V), then save. With ⇧P, the menu or card under the pointer is included automatically.</li>
             <li>The new page is frozen — it never changes, and it shows in the project next to this one.</li>
           </ul>
           <div className="mt-1 flex justify-end gap-2">

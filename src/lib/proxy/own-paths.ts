@@ -20,6 +20,10 @@
  *    exactly like Redline's own and stay Redline's.
  *  - There is a single `redline_site` cookie: with two review tabs open on
  *    different sites, a fallback request can be served from the other site.
+ *  - A site's own fetch()/XHR/beacon to /api/snapshot/… reaches the site, but
+ *    a page NAVIGATING itself to /api/proxy… or /api/snapshot/… on its own
+ *    origin (`location.href = "/api/snapshot/report"`) stays on Redline: the
+ *    bridge can't tell that from the host moving the frame (isFrameAddress).
  */
 
 /** Project, folder and review ids (newSlug() in src/lib/util.ts). */
@@ -82,4 +86,16 @@ export function isSharedPath(pathname: string): boolean {
 /** The two addresses a reviewed page needs from Redline itself: the proxy that carries its requests and the bridge script. */
 export function isProxyMachinery(pathname: string): boolean {
   return pathname === "/api/proxy" || pathname.startsWith("/api/proxy/") || pathname === "/bridge.js";
+}
+
+/**
+ * The addresses the host loads INTO the review frame: a live page through the
+ * proxy, and the stored copy of a frozen or uploaded page
+ * (`/api/snapshot/<id>`). The host moves the frame between them (freeze,
+ * unfreeze), and the bridge in the outgoing page sees that as a navigation:
+ * it must leave these alone rather than hand them to the site. Only for
+ * navigations — a site's own fetch() of /api/snapshot/… is the site's.
+ */
+export function isFrameAddress(pathname: string): boolean {
+  return pathname === "/api/proxy" || pathname.startsWith("/api/proxy/") || pathname.startsWith("/api/snapshot/");
 }

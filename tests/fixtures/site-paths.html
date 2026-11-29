@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Site paths — fixture</title>
+</head>
+<body>
+  <!-- A site with an API of its own under /api/snapshot/ (a path Redline also
+       uses for frozen pages): the page's own requests for it must reach the site. -->
+  <h1>Stats</h1>
+  <p id="stats">loading</p>
+  <script>
+    fetch("/api/snapshot/stats.json")
+      .then(function (r) { return r.json(); })
+      .then(function (j) { document.getElementById("stats").textContent = "from " + (j.from || "?"); })
+      .catch(function () { document.getElementById("stats").textContent = "error"; });
+  </script>
+</body>
+</html>
