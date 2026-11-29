@@ -46,7 +46,9 @@ test.beforeAll(async () => {
   for (const k of ["projects", "folders", "reviews", "comments", "textEdits"]) store[k] = store[k] || {};
   store.projects[PROJECT] = { id: PROJECT, name: "Redline bugs", created_by: "u1", created_at: now, updated_at: now };
   store.projects.otherproj = { id: "otherproj", name: "Someone else", created_by: "u2", created_at: now, updated_at: now };
-  store.folders.agfolder1 = { id: "agfolder1", project_id: PROJECT, name: "Checkout", position: 0, created_by: "u1", created_at: now, updated_at: now };
+  // nested: the page's `folder` is the whole path
+  store.folders.agfolder0 = { id: "agfolder0", project_id: PROJECT, parent_id: null, name: "Shop", position: 0, created_by: "u1", created_at: now, updated_at: now };
+  store.folders.agfolder1 = { id: "agfolder1", project_id: PROJECT, parent_id: "agfolder0", name: "Checkout", position: 0, created_by: "u1", created_at: now, updated_at: now };
   store.reviews.agpage001 = review("agpage001", PROJECT, "agfolder1");
   store.reviews.agpage002 = review("agpage002", PROJECT);
   store.reviews.agother01 = review("agother01", "otherproj");
@@ -100,7 +102,7 @@ test("lists open threads of the configured project with full context", async ({ 
     copy: null,
     title: "Button overlaps price",
     body: "On phones the button covers the price, ask @Sam",
-    page: { review_id: "agpage001", url: "https://example.test/agpage001", folder: "Checkout" },
+    page: { review_id: "agpage001", url: "https://example.test/agpage001", folder: "Shop / Checkout" },
     viewport: { written_at: 390, range: { min: 0, max: 699 } },
     element: { label: "main › section.hero › button", selector: "main > section.hero > button" },
     region: { x: 100, y: 600, w: 200, h: 80 },

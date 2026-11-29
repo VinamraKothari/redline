@@ -1,3 +1,4 @@
+import type { DeepDeleteScope, FolderTree } from "@/lib/folders";
 import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, OpenThreadCount, Profile, Project, ProjectInvite, ProjectMember, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
 
 /**
@@ -60,14 +61,34 @@ export interface DbAdapter {
   /** turn pending invites for this e-mail into memberships */
   claimInvites(userId: string, email: string): Promise<void>;
 
-  /* folders (migration 008) — one level deep; on Supabase every read tolerates the missing table */
-  /** ordered by position, then created_at */
+  /*
+   * folders (migration 008), nested through parent_id (migration 011). On
+   * Supabase every read tolerates the missing table or column (no folders /
+   * all top-level); a write that needs parent_id before 011 says so.
+   */
+  /** every folder of the project, at any depth, ordered by position, then created_at */
   listFolders(projectId: string): Promise<Folder[]>;
   getFolder(id: string): Promise<Folder | null>;
   createFolder(f: Folder): Promise<Folder>;
+  /** a `parent_id` that would put the folder inside itself or a descendant is refused (throws) */
   updateFolder(id: string, patch: Partial<Folder>): Promise<Folder | null>;
-  /** the folder's pages go back to the project root first; pages are never deleted with a folder */
-  deleteFolder(id: string): Promise<void>;
+  /**
+   * Deletes the folder and keeps what was in it: its subfolders and pages move
+   * up to its parent (the project root for a top-level folder), the folders
+   * after the ones already there. No page is deleted. `tree` is the project's
+   * folders as the caller just read them, so the adapter needn't read again.
+   */
+  deleteFolder(id: string, tree: FolderTree): Promise<void>;
+  /**
+   * "Delete everything inside", limited to the scope the caller checked: those
+   * pages go exactly as `deleteReview` deletes one (comments, drawings, copy
+   * edits with it), then those folders, deepest first. A page or folder that
+   * arrived inside after the check moves up to `scope.parent` instead of being
+   * deleted. Returns what was removed.
+   */
+  deleteFolderTree(scope: DeepDeleteScope): Promise<{ folders: number; pages: number }>;
+  /** how many comments (threads and replies, resolved or not) the given pages have */
+  countComments(reviewIds: string[]): Promise<number>;
   /**
    * Unresolved thread roots of every page in the project, keyed by review id
    * and split into people's threads (`open`) and generated developer threads

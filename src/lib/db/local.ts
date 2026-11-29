@@ -3,6 +3,7 @@ import path from "node:path";
 import type { DbAdapter } from "./adapter";
 import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, OpenThreadCount, Profile, Project, ProjectInvite, ProjectMember, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
 import { isDevComment } from "@/lib/figma/dev";
+import { FolderWriteError, INSIDE_ITSELF, buildTree, moveRefusal, nextPosition, reparentPlan } from "@/lib/folders";
 
 /**
  * Development fallback: a single JSON file under .data/.
@@ -33,6 +34,15 @@ const RANK: Record<Role, number> = { view: 0, edit: 1, admin: 2 };
 const empty = (): Store => ({ reviews: {}, comments: {}, shapes: {}, textEdits: {}, profiles: {}, projects: {}, folders: {}, members: {}, invites: {}, reads: {}, siteSessions: {}, settings: {}, subscriptions: {}, figmaRuns: [], admins: {}, grantCodes: {}, grantRedemptions: [], audit: [] });
 /** folder order: manual position first, then age */
 const byPosition = (a: Folder, b: Folder) => a.position - b.position || a.created_at.localeCompare(b.created_at);
+
+const projectTree = (s: Store, projectId: string) => buildTree(Object.values(s.folders).filter((f) => f.project_id === projectId));
+/** A page and everything hanging off it — the one way a page is deleted, alone or with a folder's contents. */
+function dropReview(s: Store, id: string) {
+  delete s.reviews[id];
+  for (const c of Object.values(s.comments)) if (c.review_id === id) delete s.comments[c.id];
+  for (const sh of Object.values(s.shapes)) if (sh.review_id === id) delete s.shapes[sh.id];
+  for (const e of Object.values(s.textEdits)) if (e.review_id === id) delete s.textEdits[e.id];
+}
 
 const byCreated = (a: { created_at: string }, b: { created_at: string }) => a.created_at.localeCompare(b.created_at);
 /** Stores a copy edit the way the unique (review_id, selector) constraint would: one row per block. */
@@ -354,17 +364,55 @@ const impl: DbAdapter = {
   },
   async updateFolder(id, patch) {
     const s = await load();
-    if (!s.folders[id]) return null;
-    s.folders[id] = { ...s.folders[id], ...patch, updated_at: new Date().toISOString() };
+    const f = s.folders[id];
+    if (!f) return null;
+    // the same refusal the migration-011 trigger makes on Supabase
+    if (patch.parent_id !== undefined && moveRefusal(projectTree(s, f.project_id), id, patch.parent_id ?? null)) throw new FolderWriteError(INSIDE_ITSELF, 400);
+    s.folders[id] = { ...f, ...patch, updated_at: new Date().toISOString() };
     await persist();
     return s.folders[id];
   },
-  async deleteFolder(id) {
+  async deleteFolder(id, tree) {
     const s = await load();
-    // the pages stay — they just fall back to the project root
-    for (const r of Object.values(s.reviews)) if (r.folder_id === id) r.folder_id = null;
+    if (!s.folders[id]) return;
+    // nothing inside is lost: subfolders and pages move up one level
+    const plan = reparentPlan(tree, id);
+    const placed = new Map(plan.folders.map((c) => [c.id, c.position]));
+    // a subfolder the caller's tree didn't know yet goes up too, after the others
+    let late = plan.folders.length ? plan.folders[plan.folders.length - 1].position + 1 : nextPosition(tree, plan.parent, id);
+    const now = new Date().toISOString();
+    for (const c of Object.values(s.folders)) if (c.parent_id === id) s.folders[c.id] = { ...c, parent_id: plan.parent, position: placed.get(c.id) ?? late++, updated_at: now };
+    for (const r of Object.values(s.reviews)) if (r.folder_id === id) r.folder_id = plan.parent;
     delete s.folders[id];
     await persist();
+  },
+  async deleteFolderTree(scope) {
+    const s = await load();
+    const inside = new Set(scope.levels.flat());
+    let pages = 0;
+    for (const rid of scope.pages) {
+      if (!s.reviews[rid]) continue;
+      dropReview(s, rid);
+      pages++;
+    }
+    // whatever arrived inside after the caller's check was never offered for deletion: it moves up instead
+    for (const r of Object.values(s.reviews)) if (r.folder_id && inside.has(r.folder_id)) r.folder_id = scope.parent;
+    for (const f of Object.values(s.folders)) if (!inside.has(f.id) && f.parent_id && inside.has(f.parent_id)) f.parent_id = scope.parent;
+    let folders = 0;
+    for (const level of scope.levels) {
+      for (const fid of level) {
+        if (!s.folders[fid]) continue;
+        delete s.folders[fid];
+        folders++;
+      }
+    }
+    await persist();
+    return { folders, pages };
+  },
+  async countComments(reviewIds) {
+    const s = await load();
+    const ids = new Set(reviewIds);
+    return Object.values(s.comments).filter((c) => ids.has(c.review_id)).length;
   },
   async countOpenThreads(projectId) {
     const s = await load();
@@ -402,10 +450,7 @@ const impl: DbAdapter = {
   },
   async deleteReview(id) {
     const s = await load();
-    delete s.reviews[id];
-    for (const c of Object.values(s.comments)) if (c.review_id === id) delete s.comments[c.id];
-    for (const sh of Object.values(s.shapes)) if (sh.review_id === id) delete s.shapes[sh.id];
-    for (const e of Object.values(s.textEdits)) if (e.review_id === id) delete s.textEdits[e.id];
+    dropReview(s, id);
     await persist();
   },
 

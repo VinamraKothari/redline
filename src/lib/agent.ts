@@ -3,6 +3,7 @@ import type { NextRequest } from "next/server";
 import { HttpError } from "@/lib/auth/server";
 import { bundle, copyEditLink, fileUrl, plain, type ThreadBundle } from "@/lib/export";
 import { isDevComment } from "@/lib/figma/dev";
+import { buildTree, folderPathLabel, type FolderTree } from "@/lib/folders";
 import { toMarkdown } from "@/lib/text-edits/format";
 import type { Comment, Folder, Review, TextEdit } from "@/lib/types";
 import { viewportExportLabel, viewportRange } from "@/lib/viewports";
@@ -111,18 +112,19 @@ function files(origin: string, c: Comment): AgentFile[] {
   }));
 }
 
-function pageOf(origin: string, review: Review, folders: Map<string, Folder>): AgentThread["page"] {
+function pageOf(origin: string, review: Review, folders: FolderTree): AgentThread["page"] {
   return {
     review_id: review.id,
     title: review.title,
     url: review.url,
     mode: review.mode,
-    folder: (review.folder_id && folders.get(review.folder_id)?.name) || null,
+    // the full place, top level first: "Shop / Checkout"; null at the project root
+    folder: folderPathLabel(folders, review.folder_id),
     link: `${origin}/r/${review.id}`,
   };
 }
 
-export function toAgentThread(origin: string, review: Review, folders: Map<string, Folder>, { root, replies }: ThreadBundle): AgentThread {
+export function toAgentThread(origin: string, review: Review, folders: FolderTree, { root, replies }: ThreadBundle): AgentThread {
   const a = root.anchor;
   return {
     id: root.id,
@@ -156,7 +158,7 @@ const copyText = (html: string, text: string): AgentCopyText => ({ html, markdow
  * still gets a readable item: the body says what to change, `element` says
  * where; `copy` carries the exact before/after. "done" maps to "resolved".
  */
-export function toAgentCopy(origin: string, review: Review, folders: Map<string, Folder>, e: TextEdit): AgentThread {
+export function toAgentCopy(origin: string, review: Review, folders: FolderTree, e: TextEdit): AgentThread {
   const before = copyText(e.before_html, e.before_text);
   const after = copyText(e.after_html, e.after_text);
   return {
@@ -187,11 +189,11 @@ export function toAgentCopy(origin: string, review: Review, folders: Map<string,
 
 /** Every thread and copy edit of the given reviews, oldest first, as the agent sees them. */
 export function agentThreads(origin: string, reviews: { review: Review; comments: Comment[]; textEdits?: TextEdit[] }[], folders: Folder[]): AgentThread[] {
-  const byId = new Map(folders.map((f) => [f.id, f]));
+  const tree = buildTree(folders);
   return reviews
     .flatMap(({ review, comments, textEdits = [] }) => [
-      ...bundle(comments).map((t) => toAgentThread(origin, review, byId, t)),
-      ...textEdits.map((e) => toAgentCopy(origin, review, byId, e)),
+      ...bundle(comments).map((t) => toAgentThread(origin, review, tree, t)),
+      ...textEdits.map((e) => toAgentCopy(origin, review, tree, e)),
     ])
     .sort((x, y) => x.created_at.localeCompare(y.created_at));
 }

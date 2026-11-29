@@ -8,7 +8,7 @@ import { ProjectHome } from "@/components/home/ProjectHome";
 
 export const dynamic = "force-dynamic";
 
-/** A folder inside a project: the same project page, narrowed to that folder's pages. */
+/** A folder inside a project, at any depth (folder ids are unique): the same project page, narrowed to that folder's subfolders and pages. */
 export async function generateMetadata({ params }: PageProps<"/p/[id]/f/[fid]">): Promise<Metadata> {
   const { id, fid } = await params;
   const d = await db();

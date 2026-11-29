@@ -3,22 +3,38 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AppWindow, ArrowRight, ChevronLeft, CornerUpLeft, FileCode2, Folder as FolderIcon, FolderInput, FolderPlus, Monitor, Pencil, Smartphone, SquareDashedMousePointer, Tablet, Trash2, Users } from "lucide-react";
+import { AppWindow, ArrowRight, ChevronLeft, CornerUpLeft, FileCode2, Folder as FolderIcon, FolderInput, FolderPlus, Monitor, MoreHorizontal, Pencil, Smartphone, SquareDashedMousePointer, Tablet, Trash2, Users } from "lucide-react";
 import { api } from "@/lib/api";
-import { FOLDER_NAME_MAX } from "@/lib/folders";
+import {
+  FOLDER_NAME_MAX,
+  buildTree,
+  contentsLabel,
+  directContents,
+  folderPath,
+  foldSubtrees,
+  moveRefusal,
+  nextPosition,
+  placeOf,
+  previewPick,
+  subtreeIds,
+  subtreeOpenThreads,
+  type Contents,
+  type FolderTree,
+} from "@/lib/folders";
 import type { PublicReview } from "@/lib/review";
 import { VIEWPORTS, type Folder, type OpenThreadCount, type Project, type ProjectInvite, type ProjectMember, type Role } from "@/lib/types";
 import { cn, normalizeUrl } from "@/lib/util";
 import { Logo } from "@/components/Logo";
-import { Button, ContextMenu, IconButton, Input, MenuItem, MenuSeparator, Tip, TooltipProvider } from "@/components/ui/primitives";
+import { Button, ContextMenu, IconButton, Input, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Tip, TooltipProvider } from "@/components/ui/primitives";
 import { AccountMenu, useMe } from "./AccountMenu";
-import { hasReviewDrag, setReviewDrag, useReviewDropTarget } from "./dnd";
+import { DeleteFolderDialog, type FolderContentsChoice } from "./DeleteFolderDialog";
+import { hasTileDrag, setTileDrag, useTileDropTarget, type TileDrag } from "./dnd";
 import { FolderTile } from "./FolderTile";
 import { MembersDialog } from "./MembersDialog";
-import { MoveToFolderDialog, MoveToProjectDialog, PageTile } from "./PageTile";
+import { MoveToFolderDialog, MoveToProjectDialog } from "./MoveDialog";
+import { PageTile } from "./PageTile";
 import { BottomDock, DeletePagesDialog, DragStack, SelectionBar } from "./SelectionBar";
-import { bandSelect, clickSelect, forEachPage, intersects, pagesLabel, sameSet, type Box, type Modifiers, type Point } from "./selection";
-import { sumOpenThreads } from "./ThreadBadges";
+import { bandSelect, clickSelect, folderKey, folderOfKey, forEachItem, forEachPage, intersects, itemsLabel, sameSet, type Box, type Modifiers, type Point } from "./selection";
 
 /** An open rubber band, kept in a ref: pointer moves and the auto-scroll loop update it without a render each. */
 interface Band {
@@ -52,10 +68,20 @@ interface Loaded {
   invites: ProjectInvite[];
 }
 
+/** Pages and folders on their way somewhere: a drag, or the "Move to folder…" / delete dialogs. */
+interface Items {
+  pages: PublicReview[];
+  folders: Folder[];
+}
+
+/** A trail longer than this many places (the project counts as one) collapses its middle into "…". */
+const CRUMBS_SHOWN = 4;
+
 /**
- * The project page. At the root it lists the project's folders first, then
+ * The project page. At the root it lists the top-level folders first, then
  * the pages that are in no folder; with `folderId` it shows that folder's
- * pages only (route /p/[id]/f/[fid]). Pages are created where you stand.
+ * subfolders, then its pages (route /p/[id]/f/[fid], at any depth). Pages and
+ * folders are created where you stand.
  */
 export function ProjectHome({ id, folderId }: { id: string; folderId?: string }) {
   const router = useRouter();
@@ -66,8 +92,8 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fileDrag, setFileDrag] = useState(false);
-  // the pages being dragged right now (one card, or the whole selection)
-  const [dragIds, setDragIds] = useState<string[] | null>(null);
+  // what is being dragged right now (one card, or the whole selection), by selection key
+  const [dragKeys, setDragKeys] = useState<string[] | null>(null);
   const [members, setMembers] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState("");
@@ -75,14 +101,17 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
   const fileRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const dragImage = useRef<HTMLDivElement>(null);
-  // Selected page ids — only ever pages in view: whatever leaves the view (moved, deleted) is pruned below.
+  // Selected tiles by key (see selection#folderKey) — only ever tiles in view: whatever leaves the view (moved, deleted) is pruned below.
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   // the card a Shift-click measures its range from
   const anchor = useRef<string | null>(null);
   const bandRef = useRef<Band | null>(null);
   const [band, setBand] = useState<Box | null>(null);
   const [menu, setMenu] = useState<{ at: Point; kind: "selection" | "background" } | null>(null);
-  const [bulk, setBulk] = useState<"folder" | "project" | "delete" | null>(null);
+  const [bulk, setBulk] = useState<"project" | "delete" | null>(null);
+  // the shared "Move to folder…" dialog and the folder delete dialog: for one card, or the selection
+  const [moving, setMoving] = useState<Items | null>(null);
+  const [deletingFolders, setDeletingFolders] = useState<Items | null>(null);
   // what went wrong in a bulk action, shown next to the selection bar
   const [notice, setNotice] = useState<string | null>(null);
   // Every load and every local change bumps this; a load that started before
@@ -101,53 +130,91 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
       .catch((e) => setError((e as Error).message));
   }, [id]);
   useEffect(reload, [reload]);
+  // Something on this page failed: say so, and load again — the folder may be gone (deleted in
+  // another tab or by someone else), and a fresh load takes you to the nearest folder still there.
+  const fail = useCallback(
+    (message: string) => {
+      setError(message);
+      reload();
+    },
+    [reload],
+  );
 
   const role = data?.project.role ?? "view";
   const canEdit = role !== "view";
   const admin = role === "admin";
-  const folder = folderId ? data?.folders.find((f) => f.id === folderId) : undefined;
+  const here = folderId ?? null;
 
-  // the folder was deleted while this page was open: its pages are at the root now
-  useEffect(() => {
-    if (data && folderId && !folder) router.replace(`/p/${id}`);
-  }, [data, folderId, folder, id, router]);
-
-  const { shown, folderSizes, folderCounts, rootSize } = useMemo(() => {
+  // the folder tree and everything the cards show about it, worked out once per load or change
+  const derived = useMemo(() => {
     const reviews = data?.reviews ?? [];
-    const sizes: Record<string, number> = {};
-    const perFolder: Record<string, PublicReview[]> = {};
+    const tree = buildTree(data?.folders ?? []);
+    const pagesIn = new Map<string | null, PublicReview[]>();
     for (const r of reviews) {
-      if (!r.folder_id) continue;
-      sizes[r.folder_id] = (sizes[r.folder_id] ?? 0) + 1;
-      (perFolder[r.folder_id] ??= []).push(r);
+      const at = placeOf(tree, r.folder_id);
+      const list = pagesIn.get(at);
+      if (list) list.push(r);
+      else pagesIn.set(at, [r]);
     }
-    const counts: Record<string, OpenThreadCount> = {};
-    for (const f of data?.folders ?? []) counts[f.id] = sumOpenThreads((perFolder[f.id] ?? []).map((r) => data?.counts[r.id]));
-    const root = reviews.filter((r) => !r.folder_id);
-    return { shown: folderId ? (perFolder[folderId] ?? []) : root, folderSizes: sizes, folderCounts: counts, rootSize: root.length };
-  }, [data, folderId]);
+    const pagesOf = (fid: string | null) => pagesIn.get(fid) ?? [];
+    const contents = directContents(tree, reviews);
+    const counts = subtreeOpenThreads(tree, reviews, data?.counts ?? {});
+    // "updated" means the folder or anything in it — the folder row itself only changes on rename and move
+    const latest = foldSubtrees(
+      tree,
+      (fid) => pagesOf(fid).reduce((at, p) => (p.updated_at > at ? p.updated_at : at), tree.byId.get(fid)!.updated_at),
+      (a, b) => (b > a ? b : a),
+    );
+    const pageTotals = foldSubtrees(tree, (fid) => pagesOf(fid).length, (a, b) => a + b);
+    const thumbs: Record<string, string[]> = {};
+    for (const fid of tree.byId.keys()) thumbs[fid] = previewPick(tree, fid, pagesOf, (p) => p.thumbnail_url);
+    return { tree, pagesOf, contents, counts, latest, pageTotals, thumbs };
+  }, [data]);
+  const { tree, pagesOf, contents } = derived;
+  const folder = folderId ? tree.byId.get(folderId) : undefined;
+  const path = useMemo(() => folderPath(tree, here), [tree, here]);
+  const parent = path.length > 1 ? path[path.length - 2] : null;
+  const subfolders = useMemo(() => tree.children.get(here) ?? [], [tree, here]);
+  const shown = useMemo(() => pagesOf(here), [pagesOf, here]);
+  // the grid's visual order — what Shift-click ranges and Ctrl+A go by
+  const order = useMemo(() => [...subfolders.map((f) => folderKey(f.id)), ...shown.map((r) => r.id)], [subfolders, shown]);
 
-  // Prune the selection whenever the view changes, so a page that left it (moved
+  // The folder was deleted while this page was open (in another tab, or by someone else): go to the
+  // nearest folder above it that is still there — its contents may have moved up into it — or the root.
+  const lastPath = useRef<string[]>([]);
+  useEffect(() => {
+    if (folder) lastPath.current = path.map((f) => f.id);
+    else if (data && folderId) {
+      const up = lastPath.current.findLast((fid) => fid !== folderId && tree.byId.has(fid));
+      router.replace(up ? `/p/${id}/f/${up}` : `/p/${id}`);
+    }
+  }, [data, folderId, folder, path, tree, id, router]);
+
+  // Prune the selection whenever the view changes, so a tile that left it (moved
   // to a folder, deleted) doesn't come back selected when it reappears later.
   // Adjusted during render rather than in an effect, so no frame shows the stale state.
-  const [prunedFor, setPrunedFor] = useState(shown);
-  if (prunedFor !== shown) {
-    setPrunedFor(shown);
-    const inView = new Set(shown.map((r) => r.id));
+  const [prunedFor, setPrunedFor] = useState(order);
+  if (prunedFor !== order) {
+    setPrunedFor(order);
+    const inView = new Set(order);
     if ([...selected].some((x) => !inView.has(x))) setSelected(new Set([...selected].filter((x) => inView.has(x))));
   }
 
   // the selection in visual order
   const picked = useMemo(() => shown.filter((r) => selected.has(r.id)), [shown, selected]);
-  const sel = useMemo(() => new Set(picked.map((r) => r.id)), [picked]);
+  const pickedFolders = useMemo(() => subfolders.filter((f) => selected.has(folderKey(f.id))), [subfolders, selected]);
+  const sel = useMemo(() => new Set(order.filter((k) => selected.has(k))), [order, selected]);
   const deletable = picked.filter((r) => admin || r.created_by_id === me?.id);
-  const canMoveToFolder = (data?.folders.length ?? 0) > 0 || Boolean(folderId);
+  const canMoveSelection = canMoveSomewhere(tree, here, pickedFolders);
   // The cards are memoised and get stable callbacks (a rubber band re-renders this
   // page on every pointer move); those callbacks read the current view from here.
-  const view = useRef({ data, shown, sel, picked });
+  const view = useRef({ data, tree, here, order, shown, subfolders, sel, picked, pickedFolders });
   useLayoutEffect(() => {
-    view.current = { data, shown, sel, picked };
+    view.current = { data, tree, here, order, shown, subfolders, sel, picked, pickedFolders };
   });
+
+  // dragged folders can't go into themselves: their own cards take no drop
+  const draggedFolders = useMemo(() => new Set((dragKeys ?? []).map(folderOfKey).filter((x): x is string => Boolean(x))), [dragKeys]);
 
   async function start(e?: React.FormEvent) {
     e?.preventDefault();
@@ -162,7 +229,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
       const { review } = await api.createReview({ project_id: id, folder_id: folderId, url: n, viewport });
       router.push(`/r/${review.id}`);
     } catch (err) {
-      setError((err as Error).message);
+      fail((err as Error).message);
       setBusy(false);
     }
   }
@@ -179,7 +246,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
       const { review } = await api.createReview({ project_id: id, folder_id: folderId, mode: "upload", html, title: file.name.replace(/\.html?$/i, ""), viewport });
       router.push(`/r/${review.id}`);
     } catch (err) {
-      setError((err as Error).message);
+      fail((err as Error).message);
       setBusy(false);
     }
   }
@@ -196,7 +263,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
       setRenaming(false);
       reload();
     } catch (err) {
-      setError((err as Error).message);
+      fail((err as Error).message);
     }
   }
 
@@ -208,36 +275,54 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
       return;
     }
     try {
-      const { folder: f } = await api.createFolder(id, n);
+      // inside the folder you're in; at the root, at the top level
+      const { folder: f } = await api.createFolder(id, n, here);
       setNewFolder(null);
       // show it at once; the reload confirms
       setData((d) => (d ? { ...d, folders: [...d.folders, f] } : d));
       reload();
     } catch (err) {
-      setError((err as Error).message);
+      fail((err as Error).message);
     }
   }
 
-  /** Put pages in a folder (null = root): one optimistic update, then the server's word; on failure the reload reverts what didn't move. */
-  const movePages = useCallback(
-    async (reviewIds: string[], target: string | null) => {
+  /**
+   * Put pages and folders in a folder (null = root): one optimistic update,
+   * then the server's word; on failure the reload reverts what didn't move.
+   * What is already there, and a folder that would go inside itself, is left out.
+   */
+  const moveItems = useCallback(
+    async (drag: TileDrag, target: string | null) => {
       // the dragged tiles may unmount right here (they leave this view), so their dragend never bubbles up: end the drag state ourselves
-      setDragIds(null);
-      const moving = reviewIds.filter((rid) => {
-        const r = view.current.data?.reviews.find((x) => x.id === rid);
-        return r && (r.folder_id ?? null) !== target;
+      setDragKeys(null);
+      const { data: d, tree: t } = view.current;
+      if (!d) return;
+      const pages = drag.pages.filter((rid) => {
+        const r = d.reviews.find((x) => x.id === rid);
+        return r && placeOf(t, r.folder_id) !== target;
       });
-      if (!moving.length) return;
+      const folders = drag.folders.filter((fid) => t.byId.has(fid) && (t.parentOf.get(fid) ?? null) !== target && !moveRefusal(t, fid, target));
+      if (!pages.length && !folders.length) return;
       setNotice(null);
       version.current++;
-      const ids = new Set(moving);
-      setData((d) => (d ? { ...d, reviews: d.reviews.map((x) => (ids.has(x.id) ? { ...x, folder_id: target } : x)) } : d));
+      const pageIds = new Set(pages);
+      const start = nextPosition(t, target);
+      const moved = new Map(folders.map((fid, i) => [fid, start + i]));
+      setData((x) =>
+        x
+          ? {
+              ...x,
+              reviews: x.reviews.map((r) => (pageIds.has(r.id) ? { ...r, folder_id: target } : r)),
+              folders: x.folders.map((f) => (moved.has(f.id) ? { ...f, parent_id: target, position: moved.get(f.id)! } : f)),
+            }
+          : x,
+      );
       setSelected(new Set());
-      const failed = await forEachPage(moving, (rid) => api.moveToFolder(rid, target), "move");
+      const failed = await forEachItem({ pages, folders }, { page: (rid) => api.moveToFolder(rid, target), folder: (fid) => api.moveFolder(id, fid, target) }, "move");
       if (failed) setNotice(failed);
       reload();
     },
-    [reload],
+    [id, reload],
   );
 
   /** Delete pages (already confirmed): gone from the grid at once, then the server's word. */
@@ -255,50 +340,109 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
     [reload],
   );
 
-  /** After a move through one of the dialogs: the pages have left the view. */
+  /**
+   * Delete folders (and pages selected with them), already confirmed. "move"
+   * puts what was inside each folder one level up; "delete" removes it all.
+   * Optimistic like the rest; standing inside a deleted folder, go up first.
+   */
+  async function deleteFolders(items: Items, choice: FolderContentsChoice) {
+    const { tree: t } = view.current;
+    const gone = new Set(choice === "delete" ? items.folders.flatMap((f) => subtreeIds(t, f.id)) : items.folders.map((f) => f.id));
+    const pageIds = new Set(items.pages.map((r) => r.id));
+    const up = (fid: string | null | undefined) => {
+      // a page or folder whose folder goes (in "move") lands where that folder was
+      let at = placeOf(t, fid);
+      while (at && gone.has(at)) at = t.parentOf.get(at) ?? null;
+      return at;
+    };
+    if (folderId && gone.has(folderId)) {
+      const left = up(folderId);
+      router.push(left ? `/p/${id}/f/${left}` : `/p/${id}`);
+    }
+    setNotice(null);
+    version.current++;
+    setData((d) =>
+      d
+        ? {
+            ...d,
+            reviews: d.reviews.filter((r) => !pageIds.has(r.id) && !(choice === "delete" && r.folder_id && gone.has(r.folder_id))).map((r) => (r.folder_id && gone.has(r.folder_id) ? { ...r, folder_id: up(r.folder_id) } : r)),
+            folders: d.folders.filter((f) => !gone.has(f.id)).map((f) => (f.parent_id && gone.has(f.parent_id) ? { ...f, parent_id: up(f.parent_id) } : f)),
+          }
+        : d,
+    );
+    setSelected(new Set());
+    const failed = await forEachItem(
+      { pages: items.pages.map((r) => r.id), folders: items.folders.map((f) => f.id) },
+      // an empty folder goes the same way under either choice
+      { page: (rid) => api.deleteReview(rid), folder: (fid) => api.deleteFolder(id, fid, choice) },
+      "delete",
+    );
+    if (failed) setNotice(failed);
+    reload();
+  }
+
+  /** After a move to another project: the pages have left the view. */
   const afterBulkMove = useCallback(() => {
     setSelected(new Set());
     reload();
   }, [reload]);
 
-  function openInNewTabs(reviewIds: string[]) {
+  /** "Move to folder…" on one card: it alone, even when other cards are selected. */
+  const requestMove = useCallback((key: string) => {
+    const { data: d, tree: t } = view.current;
+    const fid = folderOfKey(key);
+    const f = fid ? t.byId.get(fid) : undefined;
+    const r = fid ? undefined : d?.reviews.find((x) => x.id === key);
+    if (f || r) setMoving({ pages: r ? [r] : [], folders: f ? [f] : [] });
+  }, []);
+  const requestDelete = useCallback((fid: string) => {
+    const f = view.current.tree.byId.get(fid);
+    if (f) setDeletingFolders({ pages: [], folders: [f] });
+  }, []);
+  /** Delete for the selection: with folders in it, the dialog that asks about their contents. */
+  function deleteSelection() {
+    if (pickedFolders.length) setDeletingFolders({ pages: picked, folders: pickedFolders });
+    else if (deletable.length) setBulk("delete");
+  }
+
+  function openInNewTabs(urls: string[]) {
     // browsers may hold back all but the first as pop-ups; the address bar then offers to allow them
-    for (const rid of reviewIds) window.open(`/r/${rid}`, "_blank", "noopener");
+    for (const u of urls) window.open(u, "_blank", "noopener");
   }
 
   /* ─── selection ───────────────────────────────────────────────────────── */
 
-  const pick = useCallback((reviewId: string, mods: Modifiers) => {
-    const { sel, shown } = view.current;
-    const next = clickSelect(sel, shown.map((r) => r.id), anchor.current, reviewId, mods);
+  const pick = useCallback((key: string, mods: Modifiers) => {
+    const { sel, order } = view.current;
+    const next = clickSelect(sel, order, anchor.current, key, mods);
     anchor.current = next.anchor;
     setSelected(next.selected);
   }, []);
 
   /** A right-click on a card: part of a selection of several → the selection's menu; otherwise the card alone is selected and shows its own. */
-  const tileMenu = useCallback((reviewId: string, at: Point): boolean => {
+  const tileMenu = useCallback((key: string, at: Point): boolean => {
     const { sel } = view.current;
-    if (sel.has(reviewId) && sel.size > 1) {
+    if (sel.has(key) && sel.size > 1) {
       setMenu({ at, kind: "selection" });
       return true;
     }
-    anchor.current = reviewId;
-    setSelected(new Set([reviewId]));
+    anchor.current = key;
+    setSelected(new Set([key]));
     return false;
   }, []);
 
   /** A card starts to move: it takes the selection along when it is part of one, else it goes alone (and becomes the selection). */
-  const tileDragStart = useCallback((e: DragEvent<HTMLElement>, reviewId: string) => {
-    const { sel, picked } = view.current;
-    const ids = sel.has(reviewId) && sel.size > 1 ? picked.map((r) => r.id) : [reviewId];
-    if (ids.length === 1) {
-      anchor.current = reviewId;
-      setSelected(new Set(ids));
+  const tileDragStart = useCallback((e: DragEvent<HTMLElement>, key: string) => {
+    const { sel } = view.current;
+    const keys = sel.has(key) && sel.size > 1 ? [...sel] : [key];
+    if (keys.length === 1) {
+      anchor.current = key;
+      setSelected(new Set(keys));
     }
-    setReviewDrag(e.dataTransfer, ids);
+    setTileDrag(e.dataTransfer, { pages: keys.filter((k) => !folderOfKey(k)), folders: keys.map(folderOfKey).filter((x): x is string => Boolean(x)) });
     // a single card is its own drag image; several get the stack with the count
-    if (ids.length > 1 && dragImage.current) e.dataTransfer.setDragImage(dragImage.current, 40, 36);
-    setDragIds(ids);
+    if (keys.length > 1 && dragImage.current) e.dataTransfer.setDragImage(dragImage.current, 40, 36);
+    setDragKeys(keys);
   }, []);
 
   /** Is this pointer target empty background, where a rubber band (or the background's menu) may start? */
@@ -327,11 +471,12 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
     setBand(box);
     const r = main.getBoundingClientRect();
     const hits: string[] = [];
-    for (const el of main.querySelectorAll<HTMLElement>('[data-tile="page"]')) {
+    for (const el of main.querySelectorAll<HTMLElement>("[data-tile]")) {
       const t = el.getBoundingClientRect();
       const dx = main.scrollLeft - r.left;
       const dy = main.scrollTop - r.top;
-      if (intersects(box, { left: t.left + dx, top: t.top + dy, right: t.right + dx, bottom: t.bottom + dy }) && el.dataset.reviewId) hits.push(el.dataset.reviewId);
+      const key = el.dataset.reviewId ?? (el.dataset.folderId ? folderKey(el.dataset.folderId) : null);
+      if (key && intersects(box, { left: t.left + dx, top: t.top + dy, right: t.right + dx, bottom: t.bottom + dy })) hits.push(key);
     }
     const next = bandSelect(b.base, hits, b.toggle);
     setSelected((prev) => (sameSet(prev, next) ? prev : next));
@@ -384,7 +529,8 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
     else if (how === "click" && !b.moved && !b.toggle) setSelected(new Set());
   }
 
-  // Keyboard, Explorer style: Esc clears, Ctrl/Cmd+A selects every page in view, Delete asks to delete the selection.
+  // Keyboard, Explorer style: Esc clears, Ctrl/Cmd+A selects every card in view, Delete asks to delete the
+  // selection, Enter opens the one selected card.
   // Not while typing, and not inside a dialog or menu, which handle their own keys. The listener is
   // added once; it calls the handler of the latest render through this ref.
   const onKey = useRef<(e: KeyboardEvent) => void>(() => {});
@@ -400,12 +546,20 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
         // never the browser's select-all of the page text here, even when there is no page to select
         e.preventDefault();
-        if (shown.length) setSelected(new Set(shown.map((r) => r.id)));
+        if (order.length) setSelected(new Set(order));
         return;
       }
-      if ((e.key === "Delete" || e.key === "Backspace") && sel.size && deletable.length) {
+      if ((e.key === "Delete" || e.key === "Backspace") && sel.size && (deletable.length || (canEdit && pickedFolders.length))) {
         e.preventDefault();
-        setBulk("delete");
+        deleteSelection();
+        return;
+      }
+      // a focused link or button keeps its own Enter
+      if (e.key === "Enter" && sel.size === 1 && !t?.closest("a, button")) {
+        e.preventDefault();
+        const [key] = sel;
+        const fid = folderOfKey(key);
+        router.push(fid ? `/p/${id}/f/${fid}` : `/r/${key}`);
       }
     };
   });
@@ -430,8 +584,12 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
 
   const title = folder ? folder.name : data?.project.name;
   const canRename = folder ? canEdit : admin;
-  // New folder (editors, at the root), Select all (when there are pages), Back to project (in a folder)
-  const bgMenuHasItems = (canEdit && !folderId) || shown.length > 0 || Boolean(folderId);
+  // New folder (editors), Select all (when there is anything to select), Up / Back to project (in a folder)
+  const bgMenuHasItems = canEdit || order.length > 0 || Boolean(folderId);
+  const selLabel = itemsLabel(pickedFolders.length, picked.length, true);
+  const canDeleteSelection = deletable.length > 0 || (canEdit && pickedFolders.length > 0);
+  const lead = pickedFolders[0] ? { title: pickedFolders[0].name, thumbnail_url: derived.thumbs[pickedFolders[0].id]?.[0] ?? null, folder: true } : picked[0];
+  const deletingFrom = deletingFolders?.folders[0] ? (tree.parentOf.get(deletingFolders.folders[0].id) ?? null) : null;
 
   return (
     <TooltipProvider>
@@ -458,16 +616,16 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
           e.preventDefault();
           setMenu({ at: { x: e.clientX, y: e.clientY }, kind: "background" });
         }}
-        onDragEnd={() => setDragIds(null)}
+        onDragEnd={() => setDragKeys(null)}
         onDragOver={(e) => {
-          // a page tile on its way to a folder is not a file drop
-          if (!canEdit || hasReviewDrag(e.dataTransfer)) return;
+          // a tile on its way to a folder is not a file drop
+          if (!canEdit || hasTileDrag(e.dataTransfer)) return;
           e.preventDefault();
           setFileDrag(true);
         }}
         onDragLeave={() => setFileDrag(false)}
         onDrop={(e) => {
-          if (!canEdit || hasReviewDrag(e.dataTransfer)) return;
+          if (!canEdit || hasTileDrag(e.dataTransfer)) return;
           e.preventDefault();
           setFileDrag(false);
           const f = e.dataTransfer.files?.[0];
@@ -497,11 +655,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
             {folderId && (
               <>
                 <span aria-hidden>/</span>
-                <ProjectCrumb id={id} name={data?.project.name ?? "…"} canDrop={canEdit} dragging={dragIds?.length ?? 0} onDropPages={(ids) => movePages(ids, null)} />
-                <span aria-hidden>/</span>
-                <span className="truncate text-ink" aria-current="page">
-                  {folder?.name ?? "…"}
-                </span>
+                <Trail projectId={id} projectName={data?.project.name ?? "…"} path={path} current={folder?.name ?? "…"} canDrop={canEdit} dragging={dragKeys?.length ?? 0} onDrop={moveItems} />
               </>
             )}
           </nav>
@@ -573,7 +727,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
               {!data
                 ? ""
                 : folder
-                  ? `A folder in ${data.project.name} · ${shown.length} page${shown.length === 1 ? "" : "s"} · every member of the project sees it`
+                  ? `${parent ? `In “${parent.name}”` : `A folder in ${data.project.name}`} · ${contentsLabel(contents.get(here)).replace(/^Empty$/, "empty")} · every member of the project sees it`
                   : `You are ${role === "admin" ? "an admin — you can manage members and pages" : role === "edit" ? "an editor — you can comment, draw and add pages" : "a viewer — you can read and present"} · every member sees all pages in this project`}
             </p>
 
@@ -646,11 +800,10 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
             <div className="mb-3 flex min-h-[28px] items-center justify-between gap-3">
               <h2 className="text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-3">
                 {/* on a phone only the counts fit beside the New-folder button */}
-                <span className="max-sm:hidden">{sectionHeading(data, folder ? shown.length : null)}</span>
-                <span className="sm:hidden">{sectionHeading(data, folder ? shown.length : null, true)}</span>
+                <span className="max-sm:hidden">{sectionHeading(folderId ? "folder" : "project", contents.get(here), Boolean(data))}</span>
+                <span className="sm:hidden">{sectionHeading(folderId ? "folder" : "project", contents.get(here), Boolean(data), true)}</span>
               </h2>
               {canEdit &&
-                !folderId &&
                 data &&
                 (newFolder === null ? (
                   <Button size="sm" onClick={() => setNewFolder("")}>
@@ -681,47 +834,57 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
                   <div key={i} className="h-[58px] animate-pulse rounded-lg bg-hover" />
                 ))}
               </div>
-            ) : folderId && shown.length === 0 ? (
+            ) : folderId && order.length === 0 ? (
               <p className="rounded-lg bg-panel px-4 py-6 text-center text-[13px] text-ink-3 hairline">
-                {canEdit ? "This folder is empty — add a page above or drag pages here from the project." : "This folder is empty."}
+                {canEdit ? "This folder is empty — add a page or a folder above, or drag pages and folders here." : "This folder is empty."}
               </p>
-            ) : !folderId && data.folders.length === 0 && shown.length === 0 ? (
+            ) : !folderId && order.length === 0 ? (
               <p className="rounded-lg bg-panel px-4 py-6 text-center text-[13px] text-ink-3 hairline">
                 {canEdit ? "No pages yet — paste a URL above to add the first one. A project can hold as many pages as you like." : "No pages in this project yet."}
               </p>
             ) : (
               <ul data-testid="tile-grid" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {!folderId &&
-                  data.folders.map((f) => (
-                    <FolderTile
-                      key={f.id}
-                      folder={f}
-                      pages={data.reviews.filter((r) => r.folder_id === f.id)}
-                      counts={folderCounts[f.id]}
-                      canEdit={canEdit}
-                      onChanged={reload}
-                      onError={setError}
-                      onDropPage={movePages}
-                    />
-                  ))}
+                {subfolders.map((f) => (
+                  <FolderTile
+                    key={f.id}
+                    folder={f}
+                    contents={contents.get(f.id)}
+                    counts={derived.counts[f.id]}
+                    thumbs={derived.thumbs[f.id] ?? []}
+                    hasPages={(derived.pageTotals[f.id] ?? 0) > 0}
+                    updatedAt={derived.latest[f.id] ?? f.updated_at}
+                    canEdit={canEdit}
+                    canMoveToFolder={canMoveSomewhere(tree, here, [f])}
+                    selected={sel.has(folderKey(f.id))}
+                    dragging={Boolean(dragKeys?.includes(folderKey(f.id)))}
+                    canDrop={!draggedFolders.has(f.id)}
+                    onPick={pick}
+                    onMenu={tileMenu}
+                    onDragStart={tileDragStart}
+                    onDropItems={moveItems}
+                    onRequestMove={requestMove}
+                    onRequestDelete={requestDelete}
+                    onChanged={reload}
+                    onError={fail}
+                  />
+                ))}
                 {shown.map((r) => (
                   <PageTile
                     key={r.id}
                     r={r}
                     counts={data.counts[r.id]}
-                    folders={data.folders}
-                    folderSizes={folderSizes}
-                    rootSize={rootSize}
+                    canMoveToFolder={canMoveSelectionOf(tree, here)}
                     canEdit={canEdit}
                     canDelete={admin || r.created_by_id === me?.id}
                     selected={sel.has(r.id)}
-                    dragging={Boolean(dragIds?.includes(r.id))}
+                    dragging={Boolean(dragKeys?.includes(r.id))}
                     onPick={pick}
                     onMenu={tileMenu}
                     onDragStart={tileDragStart}
+                    onRequestMove={requestMove}
                     onDelete={deletePages}
                     onChanged={reload}
-                    onError={setError}
+                    onError={fail}
                   />
                 ))}
               </ul>
@@ -735,60 +898,75 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
               </button>
             </section>
           )}
+          {canEdit && folder && (
+            <section data-no-marquee className="mt-16 border-t border-line pt-6">
+              <button type="button" onClick={() => setDeletingFolders({ pages: [], folders: [folder] })} className="text-[12px] text-ink-3 hover:text-red">
+                Delete this folder…
+              </button>
+            </section>
+          )}
         </div>
 
         <BottomDock notice={notice} onDismiss={() => setNotice(null)}>
           {sel.size > 0 && (
             <SelectionBar
-              count={sel.size}
-              canMoveToFolder={canMoveToFolder}
+              folders={pickedFolders.length}
+              pages={picked.length}
+              canMoveToFolder={canMoveSelection}
               canMove={canEdit}
-              canDelete={deletable.length > 0}
-              onMoveToFolder={() => setBulk("folder")}
+              canDelete={canDeleteSelection}
+              onMoveToFolder={() => setMoving({ pages: picked, folders: pickedFolders })}
               onMoveToProject={() => setBulk("project")}
-              onDelete={() => setBulk("delete")}
+              onDelete={deleteSelection}
               onClear={() => setSelected(new Set())}
             />
           )}
         </BottomDock>
-        {picked.length > 1 && <DragStack ref={dragImage} lead={picked[0]} count={picked.length} />}
+        {sel.size > 1 && lead && <DragStack ref={dragImage} lead={lead} count={sel.size} />}
 
-        <ContextMenu at={menu?.at ?? null} onClose={() => setMenu(null)} label={menu?.kind === "selection" ? `Actions for ${pagesLabel(sel.size)}` : folderId ? "Folder actions" : "Project actions"}>
+        <ContextMenu at={menu?.at ?? null} onClose={() => setMenu(null)} label={menu?.kind === "selection" ? `Actions for ${selLabel}` : folderId ? "Folder actions" : "Project actions"}>
           {menu?.kind === "selection" ? (
             <>
-              <MenuItem onSelect={() => openInNewTabs(picked.map((r) => r.id))}>
+              <MenuItem onSelect={() => openInNewTabs([...pickedFolders.map((f) => `/p/${id}/f/${f.id}`), ...picked.map((r) => `/r/${r.id}`)])}>
                 <AppWindow size={13} /> Open all in new tabs
               </MenuItem>
-              {canEdit && canMoveToFolder && (
-                <MenuItem onSelect={() => setBulk("folder")}>
-                  <FolderIcon size={13} /> Move {pagesLabel(sel.size)} to folder…
+              {canEdit && canMoveSelection && (
+                <MenuItem onSelect={() => setMoving({ pages: picked, folders: pickedFolders })}>
+                  <FolderIcon size={13} /> Move {selLabel} to folder…
                 </MenuItem>
               )}
-              {canEdit && (
+              {canEdit && pickedFolders.length === 0 && (
                 <MenuItem onSelect={() => setBulk("project")}>
-                  <FolderInput size={13} /> Move {pagesLabel(sel.size)} to project…
+                  <FolderInput size={13} /> Move {selLabel} to project…
                 </MenuItem>
               )}
-              {deletable.length > 0 && (
+              {canDeleteSelection && (
                 <>
                   <MenuSeparator />
-                  <MenuItem danger onSelect={() => setBulk("delete")}>
-                    <Trash2 size={13} /> Delete {pagesLabel(sel.size)}…
+                  <MenuItem danger onSelect={deleteSelection}>
+                    <Trash2 size={13} /> Delete {selLabel}…
                   </MenuItem>
                 </>
               )}
             </>
           ) : (
             <>
-              {canEdit && !folderId && (
+              {canEdit && (
                 <MenuItem onSelect={() => setNewFolder("")}>
                   <FolderPlus size={13} /> New folder
                 </MenuItem>
               )}
-              {shown.length > 0 && (
-                <MenuItem onSelect={() => setSelected(new Set(shown.map((r) => r.id)))}>
+              {order.length > 0 && (
+                <MenuItem onSelect={() => setSelected(new Set(order))}>
                   <SquareDashedMousePointer size={13} /> Select all
                   <span className="ml-auto pl-4 text-[11px] text-ink-3">{isMac() ? "⌘A" : "Ctrl+A"}</span>
+                </MenuItem>
+              )}
+              {parent && (
+                <MenuItem asChild>
+                  <Link href={`/p/${id}/f/${parent.id}`}>
+                    <CornerUpLeft size={13} /> Up to “{parent.name}”
+                  </Link>
                 </MenuItem>
               )}
               {folderId && (
@@ -802,11 +980,31 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
           )}
         </ContextMenu>
 
-        {data && bulk === "folder" && (
-          <MoveToFolderDialog reviews={picked} folders={data.folders} folderSizes={folderSizes} rootSize={rootSize} onClose={() => setBulk(null)} onMoved={afterBulkMove} onError={setNotice} />
+        {data && moving && (
+          <MoveToFolderDialog
+            pages={moving.pages}
+            folders={moving.folders}
+            tree={tree}
+            here={here}
+            contents={contents}
+            onClose={() => setMoving(null)}
+            onMove={(target) => moveItems({ pages: moving.pages.map((r) => r.id), folders: moving.folders.map((f) => f.id) }, target)}
+          />
         )}
         {bulk === "project" && <MoveToProjectDialog reviews={picked} onClose={() => setBulk(null)} onMoved={afterBulkMove} onError={setNotice} />}
         {bulk === "delete" && <DeletePagesDialog selected={picked.length} deletable={deletable} onClose={() => setBulk(null)} onDelete={deletePages} />}
+        {data && deletingFolders && (
+          <DeleteFolderDialog
+            projectId={id}
+            folders={deletingFolders.folders}
+            pages={deletingFolders.pages.filter((r) => admin || r.created_by_id === me?.id)}
+            selectedPages={deletingFolders.pages.length}
+            contents={contents}
+            parentName={deletingFrom ? (tree.byId.get(deletingFrom)?.name ?? null) : null}
+            onClose={() => setDeletingFolders(null)}
+            onDelete={(choice) => deleteFolders({ pages: deletingFolders.pages.filter((r) => admin || r.created_by_id === me?.id), folders: deletingFolders.folders }, choice)}
+          />
+        )}
 
         {data && me && (
           <MembersDialog
@@ -825,15 +1023,26 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
   );
 }
 
-/** "Pages in this project · 6 pages · 3 folders" — the grid mixes both kinds at the root, so both are counted; `short` drops the prefix. */
-function sectionHeading(data: Loaded | null, inFolder: number | null, short = false): string {
-  const n = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
-  const prefix = (text: string) => (short ? "" : `${text} · `);
-  if (inFolder !== null) return `${prefix("Pages in this folder")}${short ? n(inFolder, "page") : inFolder}`;
-  if (!data) return short ? "Pages" : "Pages in this project";
-  if (!data.folders.length) return `${prefix("Pages in this project")}${short ? n(data.reviews.length, "page") : data.reviews.length}`;
-  return `${prefix("Pages in this project")}${n(data.reviews.length, "page")} · ${n(data.folders.length, "folder")}`;
+/**
+ * "In this project · 2 folders · 3 pages", "In this folder · Empty" — what the grid below holds (the
+ * direct contents, as a folder card's caption says it), the same way at the root and in a folder;
+ * `short` (a phone, beside the New-folder button) drops the prefix.
+ */
+function sectionHeading(where: "project" | "folder", c: Contents | undefined, loaded: boolean, short = false): string {
+  if (!loaded) return short ? "" : `In this ${where}`;
+  return short ? contentsLabel(c) : `In this ${where} · ${contentsLabel(c)}`;
 }
+
+/** Is there anywhere in the project the given folders (and any pages beside them) could go from `here`? */
+function canMoveSomewhere(tree: FolderTree, here: string | null, folders: readonly Folder[]): boolean {
+  // the root, at least, when they are in a folder
+  if (here !== null) return true;
+  const blocked = new Set(folders.flatMap((f) => subtreeIds(tree, f.id)));
+  for (const fid of tree.byId.keys()) if (!blocked.has(fid)) return true;
+  return false;
+}
+/** …and for pages alone: nothing to choose from when the project has no folders and they are at the root. */
+const canMoveSelectionOf = (tree: FolderTree, here: string | null) => canMoveSomewhere(tree, here, []);
 
 /** For the shortcut hint in a menu. */
 function isMac(): boolean {
@@ -841,21 +1050,109 @@ function isMac(): boolean {
 }
 
 /**
- * The project's name in the breadcrumb of a folder page. While page tiles are
- * being dragged it doubles as the way back to the root: drop them here.
+ * The breadcrumb of a folder page after "Projects /": the project, the
+ * folders above this one and this one — `Project › Shop › Checkout`. Every
+ * place but the last is a link and, while tiles are being dragged, a drop
+ * target (the project's name puts them back at the root). A long trail keeps
+ * the project, the parent and this folder, and folds the rest into "…", a
+ * menu of the folders in between; names truncate so a phone never scrolls
+ * sideways.
  */
-function ProjectCrumb({ id, name, canDrop, dragging, onDropPages }: { id: string; name: string; canDrop: boolean; dragging: number; onDropPages: (reviewIds: string[]) => void }) {
-  const { over, props } = useReviewDropTarget(onDropPages, canDrop);
+function Trail({
+  projectId,
+  projectName,
+  path,
+  current,
+  canDrop,
+  dragging,
+  onDrop,
+}: {
+  projectId: string;
+  projectName: string;
+  /** from the top level down to this folder */
+  path: Folder[];
+  current: string;
+  canDrop: boolean;
+  /** how many tiles are being dragged right now */
+  dragging: number;
+  onDrop: (drag: TileDrag, target: string | null) => void;
+}) {
+  const above = path.slice(0, -1);
+  const fold = 1 + path.length > CRUMBS_SHOWN;
+  const hidden = fold ? above.slice(0, -1) : [];
+  const shownAbove = fold ? above.slice(-1) : above;
+  const sep = <span aria-hidden className="shrink-0 text-ink-3">›</span>;
+  return (
+    <>
+      <Crumb href={`/p/${projectId}`} name={projectName} target={null} testId="project-crumb" canDrop={canDrop} dragging={dragging} onDrop={onDrop} />
+      {hidden.length > 0 && (
+        <>
+          {sep}
+          <Menu>
+            <MenuTrigger asChild>
+              <IconButton size="sm" aria-label={`${hidden.length} more folder${hidden.length === 1 ? "" : "s"}`} title={hidden.map((f) => f.name).join(" › ")} className="h-6 w-6 shrink-0">
+                <MoreHorizontal size={13} />
+              </IconButton>
+            </MenuTrigger>
+            <MenuContent align="start" className="max-w-[min(320px,calc(100vw-32px))]">
+              {hidden.map((f, i) => (
+                <MenuItem key={f.id} asChild>
+                  <Link href={`/p/${projectId}/f/${f.id}`} style={{ paddingLeft: 8 + i * 10 }}>
+                    <FolderIcon size={13} className="shrink-0 text-ink-2" />
+                    <span className="truncate">{f.name}</span>
+                  </Link>
+                </MenuItem>
+              ))}
+            </MenuContent>
+          </Menu>
+        </>
+      )}
+      {shownAbove.map((f) => (
+        <span key={f.id} className="contents">
+          {sep}
+          <Crumb href={`/p/${projectId}/f/${f.id}`} name={f.name} target={f.id} testId="folder-crumb" canDrop={canDrop} dragging={dragging} onDrop={onDrop} />
+        </span>
+      ))}
+      {sep}
+      <span className="min-w-0 truncate px-1.5 text-ink" aria-current="page" title={current}>
+        {current}
+      </span>
+    </>
+  );
+}
+
+/** One place in the trail: a link, and while tiles are being dragged, the way to move them there. */
+function Crumb({
+  href,
+  name,
+  target,
+  testId,
+  canDrop,
+  dragging,
+  onDrop,
+}: {
+  href: string;
+  name: string;
+  /** the folder it stands for; null = the project root */
+  target: string | null;
+  testId: string;
+  canDrop: boolean;
+  dragging: number;
+  onDrop: (drag: TileDrag, target: string | null) => void;
+}) {
+  const { over, props } = useTileDropTarget((drag) => onDrop(drag, target), canDrop);
+  const what = dragging === 1 ? "it" : `the ${dragging}`;
   return (
     <Link
-      href={`/p/${id}`}
+      href={href}
       {...props}
-      data-testid="project-crumb"
+      data-testid={testId}
+      data-folder-id={target ?? undefined}
       data-drop-over={over || undefined}
-      title={dragging ? `Drop here to move ${dragging === 1 ? "the page" : `the ${dragging} pages`} back to the project` : undefined}
+      title={dragging && canDrop ? `Drop here to move ${what} ${target ? `into “${name}”` : "back to the project"}` : name}
       className={cn(
-        "min-w-0 truncate rounded-md px-1.5 py-0.5 transition-[box-shadow,background-color,color] hover:text-ink",
-        dragging > 0 && "bg-blue-soft text-blue",
+        "min-w-[2.5rem] max-w-[8rem] shrink truncate rounded-md px-1.5 py-0.5 transition-[box-shadow,background-color,color] hover:text-ink sm:max-w-[14rem]",
+        dragging > 0 && canDrop && "bg-blue-soft text-blue",
         over && "shadow-[0_0_0_2px_var(--blue)]",
       )}
     >

@@ -19,6 +19,19 @@ export interface TextEditPut {
 
 export type ProjectSummary = Project & { role: Role; review_count: number; preview_urls: string[] };
 
+/** `GET /api/projects/[id]/folders/[fid]`: the folder, where it is, and everything inside it at any depth. */
+export interface FolderSummary {
+  folder: Folder;
+  /** from the top level down to the folder itself */
+  path: Folder[];
+  /** subfolders at any depth, pages in them all, and the comments (threads and replies) on those pages */
+  counts: { folders: number; pages: number; comments: number };
+  /** may the caller choose "Delete everything inside"? */
+  canDeleteContents: boolean;
+  /** why not, when they may not */
+  reason: string | null;
+}
+
 /** What a 402 from the API carries, and what the upgrade dialog receives via the `redline:paywall` event. */
 export interface PaywallDetail {
   plan: Exclude<PlanId, "free">;
@@ -171,15 +184,24 @@ export const api = {
   },
 
   /* folders */
-  createFolder(projectId: string, name: string) {
-    return call<{ folder: Folder }>(`/api/projects/${projectId}/folders`, { method: "POST", body: JSON.stringify({ name }) });
+  /** a folder inside `parentId` (null or missing = the top level of the project) */
+  createFolder(projectId: string, name: string, parentId: string | null = null) {
+    return call<{ folder: Folder }>(`/api/projects/${projectId}/folders`, { method: "POST", body: JSON.stringify({ name, parent_id: parentId }) });
   },
   renameFolder(projectId: string, folderId: string, name: string) {
     return call<{ folder: Folder }>(`/api/projects/${projectId}/folders/${folderId}`, { method: "PATCH", body: JSON.stringify({ name }) });
   },
-  /** the folder's pages go back to the project root */
-  deleteFolder(projectId: string, folderId: string) {
-    return call<{ ok: true }>(`/api/projects/${projectId}/folders/${folderId}`, { method: "DELETE" });
+  /** put a folder inside another folder of its project; null = the top level. Refused (400) into itself or one of its own folders. */
+  moveFolder(projectId: string, folderId: string, parentId: string | null) {
+    return call<{ folder: Folder }>(`/api/projects/${projectId}/folders/${folderId}`, { method: "PATCH", body: JSON.stringify({ parent_id: parentId }) });
+  },
+  /** what deleting the folder would touch, and whether the caller may delete everything inside */
+  folderSummary(projectId: string, folderId: string) {
+    return call<FolderSummary>(`/api/projects/${projectId}/folders/${folderId}`, { cache: "no-store" });
+  },
+  /** "move" keeps the contents (they go up one level); "delete" deletes every page inside, at any depth */
+  deleteFolder(projectId: string, folderId: string, contents: "move" | "delete" = "move") {
+    return call<{ ok: true; folders: number; pages: number }>(`/api/projects/${projectId}/folders/${folderId}?contents=${contents}`, { method: "DELETE" });
   },
   /** put a page in a folder of its project; null = back to the root */
   moveToFolder(reviewId: string, folderId: string | null) {

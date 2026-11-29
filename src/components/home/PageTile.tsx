@@ -4,13 +4,14 @@ import { memo, useEffect, useRef, useState, type DragEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppWindow, Check, ExternalLink, Folder as FolderIcon, FolderInput, Globe, ImageDown, MoreHorizontal, Pencil, Snowflake, Trash2 } from "lucide-react";
-import { Button, ContextMenu, Dialog, DialogContent, IconButton, Input, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/primitives";
-import { api, type ProjectSummary } from "@/lib/api";
+import { ContextMenu, IconButton, Input, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/primitives";
+import { api } from "@/lib/api";
 import type { PublicReview } from "@/lib/review";
-import type { Folder, OpenThreadCount } from "@/lib/types";
+import type { OpenThreadCount } from "@/lib/types";
 import { cn, hostOf, timeAgo } from "@/lib/util";
+import { MoveToProjectDialog } from "./MoveDialog";
 import { DeletePagesDialog } from "./SelectionBar";
-import { forEachPage, isMenuKey, modifiersOf, pagesLabel, pointUnder, type Modifiers, type Point } from "./selection";
+import { isMenuKey, modifiersOf, pointUnder, type Modifiers, type Point } from "./selection";
 import { ThreadBadges } from "./ThreadBadges";
 
 /**
@@ -26,9 +27,7 @@ import { ThreadBadges } from "./ThreadBadges";
 export const PageTile = memo(function PageTile({
   r,
   counts,
-  folders,
-  folderSizes,
-  rootSize,
+  canMoveToFolder,
   canEdit,
   canDelete,
   selected,
@@ -36,6 +35,7 @@ export const PageTile = memo(function PageTile({
   onPick,
   onMenu,
   onDragStart,
+  onRequestMove,
   onDelete,
   onChanged,
   onError,
@@ -43,12 +43,8 @@ export const PageTile = memo(function PageTile({
   r: PublicReview;
   /** unresolved threads of this page; absent = none */
   counts?: OpenThreadCount;
-  /** the project's folders, for "Move to folder…" */
-  folders: Folder[];
-  /** pages per folder id, shown next to each choice */
-  folderSizes: Record<string, number>;
-  /** pages at the project root */
-  rootSize: number;
+  /** is there anywhere else in the project to put it? (no folders and already at the root = nowhere) */
+  canMoveToFolder: boolean;
   canEdit: boolean;
   canDelete: boolean;
   selected: boolean;
@@ -59,6 +55,8 @@ export const PageTile = memo(function PageTile({
   /** a right-click (or Shift+F10): true when the project page shows its menu for the whole selection instead of this card's */
   onMenu: (id: string, at: Point) => boolean;
   onDragStart: (e: DragEvent<HTMLElement>, id: string) => void;
+  /** "Move to folder…": the project page opens its dialog, shared with folders and selections */
+  onRequestMove: (id: string) => void;
   /** delete (already confirmed) — the project page's bulk delete, so one page and many behave alike */
   onDelete: (ids: string[]) => void;
   onChanged: () => void;
@@ -79,7 +77,7 @@ export const PageTile = memo(function PageTile({
     returnFocus.current = false;
     menuTrigger.current?.focus();
   }, [renaming]);
-  const [moving, setMoving] = useState<"folder" | "project" | null>(null);
+  const [movingToProject, setMovingToProject] = useState(false);
   const [deleting, setDeleting] = useState(false);
   // On a touch screen a double-tap is unreliable (iOS zooms instead), so a tap
   // on the preview opens the page as the link it used to be; the pointer type of
@@ -88,8 +86,6 @@ export const PageTile = memo(function PageTile({
   const [menuAt, setMenuAt] = useState<Point | null>(null);
   const [name, setName] = useState(r.title);
   const [refreshing, setRefreshing] = useState(false);
-  // nothing to choose from when the project has no folders and the page is already at the root
-  const canMoveToFolder = folders.length > 0 || Boolean(r.folder_id);
   const href = `/r/${r.id}`;
 
   async function refreshPreview() {
@@ -149,11 +145,11 @@ export const PageTile = memo(function PageTile({
             <Pencil size={13} /> Rename
           </MenuItem>
           {canMoveToFolder && (
-            <MenuItem onSelect={() => setMoving("folder")}>
+            <MenuItem onSelect={() => onRequestMove(r.id)}>
               <FolderIcon size={13} /> Move to folder…
             </MenuItem>
           )}
-          <MenuItem onSelect={() => setMoving("project")}>
+          <MenuItem onSelect={() => setMovingToProject(true)}>
             <FolderInput size={13} /> Move to project…
           </MenuItem>
           <MenuItem onSelect={refreshPreview} disabled={refreshing}>
@@ -324,171 +320,7 @@ export const PageTile = memo(function PageTile({
         {items}
       </ContextMenu>
       {deleting && <DeletePagesDialog selected={1} deletable={[r]} onClose={() => setDeleting(false)} onDelete={onDelete} />}
-      {moving === "project" && <MoveToProjectDialog reviews={[r]} onClose={() => setMoving(null)} onMoved={onChanged} onError={onError} />}
-      {moving === "folder" && <MoveToFolderDialog reviews={[r]} folders={folders} folderSizes={folderSizes} rootSize={rootSize} onClose={() => setMoving(null)} onMoved={onChanged} onError={onError} />}
+      {movingToProject && <MoveToProjectDialog reviews={[r]} onClose={() => setMovingToProject(false)} onMoved={onChanged} onError={onError} />}
     </li>
   );
 });
-
-/** "Move "Pricing"" for one page, "Move 3 pages" for a selection. */
-function moveTitle(reviews: PublicReview[]): string {
-  return reviews.length === 1 ? `Move "${reviews[0].title}"` : `Move ${pagesLabel(reviews.length)}`;
-}
-
-/** The shape of one row in a "move" dialog: a radio, a name and how many pages are already there. */
-function Choice({ name, checked, disabled, count, note, onPick }: { name: string; checked: boolean; disabled?: boolean; count: number; note?: string; onPick: () => void }) {
-  return (
-    <label
-      className={cn(
-        "flex items-center gap-3 rounded-lg px-3 py-2",
-        disabled ? "cursor-default opacity-60" : "cursor-pointer hover:bg-hover",
-        // the ring stands in for the hairline (both are box-shadows), so the chosen row has one clear outline
-        checked ? "shadow-[0_0_0_2px_var(--blue)]" : "hairline",
-      )}
-    >
-      <input type="radio" name="move-to" checked={checked} disabled={disabled} onChange={onPick} className="accent-[var(--blue)]" />
-      <span className="flex-1 truncate text-[13px] font-medium text-ink">{name}</span>
-      {note && <span className="rounded-full bg-paper px-1.5 py-0.5 text-[10.5px] font-medium text-ink-3 hairline">{note}</span>}
-      <span className="text-[11.5px] text-ink-3">
-        {count} page{count === 1 ? "" : "s"}
-      </span>
-    </label>
-  );
-}
-
-/**
- * Pick a folder of this project (or the root) for one page or a selection.
- * The pages always come from one view, so they share a place: it is marked
- * current and can't be chosen.
- */
-export function MoveToFolderDialog({
-  reviews,
-  folders,
-  folderSizes,
-  rootSize,
-  onClose,
-  onMoved,
-  onError,
-}: {
-  reviews: PublicReview[];
-  folders: Folder[];
-  folderSizes: Record<string, number>;
-  rootSize: number;
-  onClose: () => void;
-  onMoved: () => void;
-  onError: (m: string) => void;
-}) {
-  const current = reviews[0]?.folder_id ?? null;
-  // "" stands for the root so the state can tell "root chosen" from "nothing chosen yet"
-  const [choice, setChoice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  async function move() {
-    if (choice === null) return;
-    setBusy(true);
-    const failed = await forEachPage(
-      reviews.map((r) => r.id),
-      (id) => api.moveToFolder(id, choice || null),
-      "move",
-    );
-    if (failed) onError(failed);
-    // even a partial failure moved something: close and let the reload show where everything is now
-    if (failed && reviews.length === 1) {
-      setBusy(false);
-      return;
-    }
-    onClose();
-    onMoved();
-  }
-
-  const one = reviews.length === 1;
-  return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent title={moveTitle(reviews)} description={one ? "Everyone in the project still sees the page — it just changes place." : "Everyone in the project still sees the pages — they just change place."} width={420}>
-        <ul className="flex max-h-[50vh] flex-col gap-1 overflow-y-auto p-0.5">
-          <li>
-            <Choice name="Project root (no folder)" checked={choice === ""} disabled={current === null} note={current === null ? "current" : undefined} count={rootSize} onPick={() => setChoice("")} />
-          </li>
-          {folders.map((f) => (
-            <li key={f.id}>
-              <Choice name={f.name} checked={choice === f.id} disabled={current === f.id} note={current === f.id ? "current" : undefined} count={folderSizes[f.id] ?? 0} onPick={() => setChoice(f.id)} />
-            </li>
-          ))}
-        </ul>
-        <div className="mt-4 flex justify-end gap-2">
-          <Button variant="secondary" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button variant="primary" disabled={choice === null || busy} onClick={move}>
-            {busy ? "Moving…" : "Move"}
-          </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-/** Pick another project (one the caller may edit) for one page or a selection; comments and drawings go along. */
-export function MoveToProjectDialog({ reviews, onClose, onMoved, onError }: { reviews: PublicReview[]; onClose: () => void; onMoved: () => void; onError: (m: string) => void }) {
-  const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
-  const [choice, setChoice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const from = reviews[0]?.project_id;
-
-  useEffect(() => {
-    api
-      .listProjects()
-      .then(({ projects }) => setProjects(projects.filter((p) => p.role !== "view" && p.id !== from)))
-      .catch((e) => onError((e as Error).message));
-  }, [from, onError]);
-
-  async function move() {
-    if (!choice) return;
-    setBusy(true);
-    const failed = await forEachPage(
-      reviews.map((r) => r.id),
-      (id) => api.patchReview(id, { project_id: choice }),
-      "move",
-    );
-    if (failed) onError(failed);
-    if (failed && reviews.length === 1) {
-      setBusy(false);
-      return;
-    }
-    onClose();
-    onMoved();
-  }
-
-  const one = reviews.length === 1;
-  return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent
-        title={moveTitle(reviews)}
-        description={one ? "The page, its comments and drawings move together. Members of the other project will see it there." : "The pages, their comments and drawings move together. Members of the other project will see them there."}
-        width={420}
-      >
-        {projects === null ? (
-          <div className="h-10 animate-pulse rounded-lg bg-hover" />
-        ) : projects.length === 0 ? (
-          <p className="text-[13px] text-ink-2">You don&apos;t have edit access to any other project yet.</p>
-        ) : (
-          <ul className="flex max-h-[50vh] flex-col gap-1 overflow-y-auto p-0.5">
-            {projects.map((p) => (
-              <li key={p.id}>
-                <Choice name={p.name} checked={choice === p.id} count={p.review_count} onPick={() => setChoice(p.id)} />
-              </li>
-            ))}
-          </ul>
-        )}
-        <div className="mt-4 flex justify-end gap-2">
-          <Button variant="secondary" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button variant="primary" disabled={!choice || busy} onClick={move}>
-            {busy ? "Moving…" : "Move"}
-          </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}

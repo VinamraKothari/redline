@@ -15,6 +15,17 @@ export interface ChangelogEntry {
 export const CHANGELOG: ChangelogEntry[] = [
   {
     date: "2026-11-29",
+    title: "Folders inside folders",
+    tag: "new",
+    items: [
+      "Folders can now hold folders — as deep as you like. Press New folder inside any folder; the breadcrumb shows the whole way down (Project › Shop › Checkout), and every step of it is a link and a place to drop cards.",
+      "Folders move like pages: select them with a click, Ctrl/Shift-click, Ctrl+A or a rectangle, drag them onto another folder or the breadcrumb, or use Move to folder…, which now shows the whole project as a tree.",
+      "Deleting a folder asks what happens to what's inside: move it all up one level (nothing is lost), or delete everything inside — with the exact number of folders, pages and comments on the red button. Only admins, or whoever added every page inside, can do the second.",
+      "A folder card adds up the unresolved comments of everything inside it, shows previews from its subfolders when it has no pages of its own, and says what it holds: “2 folders · 3 pages”.",
+    ],
+  },
+  {
+    date: "2026-11-29",
     title: "Freeze keeps the hover",
     tag: "fixed",
     items: [

@@ -42,14 +42,3 @@ export function ThreadBadges({ counts, className }: { counts?: OpenThreadCount; 
     </span>
   );
 }
-
-/** Adds the counts of several pages (a folder's badge). */
-export function sumOpenThreads(list: (OpenThreadCount | undefined)[]): OpenThreadCount {
-  const total: OpenThreadCount = { open: 0, dev: 0 };
-  for (const c of list) {
-    if (!c) continue;
-    total.open += c.open;
-    total.dev += c.dev;
-  }
-  return total;
-}

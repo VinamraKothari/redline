@@ -144,9 +144,12 @@ test("tiles: rubber band, Ctrl/Shift-click, Esc, Ctrl+A; right-click menus; mult
   await expect.poll(() => folderOf(page, order[3])).toBe(fid);
   await expect.poll(() => folderOf(page, order[2])).toBeNull();
 
-  // ── the bar's "Move to folder…" moves the selection
+  // ── the bar's "Move to folder…" moves the selection. Ctrl+A takes the folder too (folders are
+  // selectable since nested folders); Ctrl+click on its preview leaves just the pages.
   await page.keyboard.press("ControlOrMeta+a");
-  await expect(bar(page)).toContainText("2 pages selected");
+  await expect(bar(page)).toContainText("1 folder, 2 pages selected");
+  await folderTile.locator('[title="Click to select · double-click to open"]').click({ modifiers: ["ControlOrMeta"] });
+  await expect(bar(page)).toContainText(/^2 pages selected/);
   await bar(page).getByRole("button", { name: "Move to folder…" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("Move 2 pages");
@@ -163,7 +166,8 @@ test("tiles: rubber band, Ctrl/Shift-click, Esc, Ctrl+A; right-click menus; mult
   const keep = order[4];
   await page.mouse.click(10, 500, { button: "right" });
   await expect(menu.getByRole("menuitem", { name: "Back to project" })).toBeVisible();
-  await expect(menu.getByRole("menuitem", { name: "New folder" })).toHaveCount(0);
+  // folders nest, so a folder's background offers New folder too
+  await expect(menu.getByRole("menuitem", { name: "New folder" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   await page.keyboard.press("ControlOrMeta+a");
@@ -291,7 +295,7 @@ test("tiles: the selection forgets pages that leave the view; right-click on the
   });
   await preview(tile(c.id)).click({ button: "right" });
   await menu.getByRole("menuitem", { name: "Delete page…" }).click();
-  await expect(dialog).toContainText('Delete "Gamma" and all its comments?');
+  await expect(dialog).toContainText("Delete “Gamma” and all its comments?");
   await dialog.getByRole("button", { name: "Delete page" }).click();
   await expect(tiles(page)).toHaveCount(0);
   await expect.poll(async () => (await page.request.get(`/api/reviews/${c.id}`)).ok()).toBe(false);

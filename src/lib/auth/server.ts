@@ -4,6 +4,7 @@ import { db } from "@/lib/db";
 import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from "@/lib/supabase-config";
 import { ROLE_RANK, type Profile, type Review, type Role } from "@/lib/types";
 import { colorFor } from "@/lib/util";
+import { isFolderWriteError } from "@/lib/folders";
 
 /**
  * Server-side identity. The browser signs in with Google through Supabase
@@ -163,6 +164,8 @@ export function guarded<A extends unknown[]>(fn: (...a: A) => Promise<Response>)
       return await fn(...a);
     } catch (e) {
       if (e instanceof HttpError) return Response.json({ error: e.message, ...e.extra }, { status: e.status });
+      // a folder write the storage refused (a loop, a missing migration) is the caller's to fix, not a 500
+      if (isFolderWriteError(e)) return Response.json({ error: e.message }, { status: e.status });
       console.error("[redline] route failed", e);
       return Response.json({ error: (e as Error).message || "Something went wrong." }, { status: 500 });
     }

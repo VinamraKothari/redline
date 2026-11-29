@@ -93,14 +93,20 @@ export interface Project {
 }
 
 /**
- * A folder inside a project — one level deep, never nested. Pages point at
- * it with `folder_id`; a page without one sits at the project root.
+ * A folder inside a project. Folders nest to any depth through `parent_id`;
+ * pages point at a folder with `folder_id`, and a page without one sits at
+ * the project root.
  */
 export interface Folder {
   id: string;
   project_id: string;
+  /**
+   * the folder this one sits in; missing or null = top level of the project
+   * (optional so the local store and Supabase before migration 011 keep working)
+   */
+  parent_id?: string | null;
   name: string;
-  /** manual order among the project's folders; ties broken by created_at */
+  /** manual order among the folders of the same parent; ties broken by created_at */
   position: number;
   created_by: string | null;
   created_at: string;

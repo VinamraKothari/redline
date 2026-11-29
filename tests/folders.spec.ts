@@ -93,7 +93,8 @@ test("folders: create, rename, move pages by dialog and by drag, open, delete �
   await page.keyboard.press("Enter");
   await expect(folderTile).toHaveCount(1);
   await expect(folderTile).toContainText("Marketing");
-  await expect(folderTile).toContainText("0 pages");
+  // the caption counts what sits directly inside, file-manager style
+  await expect(folderTile).toContainText("Empty ·");
   await expect(folderTile).toContainText("Empty folder");
   const fid = (await folderTile.locator("a").first().getAttribute("href"))!.split("/f/")[1];
   expect(fid).toBeTruthy();
@@ -148,7 +149,8 @@ test("folders: create, rename, move pages by dialog and by drag, open, delete �
   await expect(page.locator('[data-testid="page-tile"]')).toHaveCount(1);
   await expect(tileA).toBeVisible();
   await expect(page.getByPlaceholder(/Add a page to this folder/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "New folder" })).toHaveCount(0);
+  // folders nest: a folder can hold folders too (nested-folders.spec.ts)
+  await expect(page.getByRole("button", { name: "New folder" })).toBeVisible();
   // the browser's back button works — it was a plain navigation
   await page.goBack();
   await page.waitForURL(`**/p/${project.id}`);
@@ -189,12 +191,12 @@ test("folders: create, rename, move pages by dialog and by drag, open, delete �
   const emptyFolder = ((await (await page.request.post(`/api/projects/${project.id}/folders`, { data: { name: "  Later  " } })).json()) as { folder: { id: string; name: string } }).folder;
   expect(emptyFolder.name).toBe("Later");
   await page.goto(`/p/${project.id}/f/${emptyFolder.id}`);
-  await expect(page.getByText(/This folder is empty — add a page above or drag pages here/)).toBeVisible();
+  await expect(page.getByText("This folder is empty — add a page or a folder above, or drag pages and folders here.")).toBeVisible();
 
   // delete the first folder: its pages come back to the root, comments intact
   await page.goto(`/p/${project.id}`);
   await expect(page.locator('[data-testid="page-tile"]')).toHaveCount(2); // B and C
-  await expect(page.getByRole("heading", { level: 2 })).toHaveText(/Pages in this project · 3 pages · 2 folders/);
+  await expect(page.getByRole("heading", { level: 2 })).toHaveText(/^In this project · 2 folders · 2 pages/);
   await page.getByRole("button", { name: "Options for folder Marketing pages" }).click();
   await page.getByRole("menuitem", { name: /Delete folder/ }).click();
   await expect(page.getByRole("dialog")).toContainText("The page inside moves back to the project — nothing is deleted.");

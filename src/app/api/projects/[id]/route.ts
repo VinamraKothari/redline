@@ -7,7 +7,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * A project with its reviews, folders, members and (for admins) pending
+ * A project with its reviews, all its folders (nested through `parent_id`), members and (for admins) pending
  * invites, plus `counts`: unresolved threads per review, so the page cards can
  * wear a badge without anyone opening them.
  */
@@ -27,7 +27,8 @@ export const GET = guarded(async (_req: NextRequest, ctx: RouteContext<"/api/pro
   return Response.json({
     project: { ...project, role },
     reviews: reviews.map((r) => publicReview(r, role, user.id)),
-    folders,
+    // every folder at any depth; rows from before migration 011 have no parent_id and are top-level
+    folders: folders.map((f) => ({ ...f, parent_id: f.parent_id ?? null })),
     counts,
     members,
     invites,

@@ -4,6 +4,7 @@ import { supabaseSecret } from "./index";
 import { SUPABASE_URL } from "@/lib/supabase-config";
 import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, OpenThreadCount, Profile, Project, ProjectInvite, ProjectMember, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
 import { isDevComment } from "@/lib/figma/dev";
+import { FolderWriteError, NESTED_NOT_SET_UP, reparentPlan } from "@/lib/folders";
 
 const BUCKET = "snapshots";
 const THUMBS = "thumbnails";
@@ -15,6 +16,27 @@ const RANK: Record<Role, number> = { view: 0, edit: 1, admin: 2 };
  */
 const missingFolders = (message: string) => /(relation|table) ["']public\.folders["']|column .*folder_id.* does not exist|'folder_id' column .*schema cache/i.test(message);
 const FOLDERS_NOT_SET_UP = "Folders are not set up yet — run migration 008 first.";
+/**
+ * The `folders.parent_id` column (migration 011) isn't there yet. Until then
+ * every folder reads as top-level (the rows simply have no parent_id) and only
+ * a write that names a parent fails, with NESTED_NOT_SET_UP.
+ */
+const missingParent = (message: string) => /column .*parent_id.* does not exist|'parent_id' column .*schema cache/i.test(message);
+/**
+ * A failed folder write, as the routes should answer it: a missing migration
+ * (409, say which), a refusal by the migration-011 trigger (check_violation,
+ * or its "no such parent" foreign_key_violation: 400 with its message), or a
+ * real error.
+ */
+function folderWriteError(error: { message: string; code?: string }): Error {
+  if (missingFolders(error.message)) return new FolderWriteError(FOLDERS_NOT_SET_UP, 409);
+  if (missingParent(error.message)) return new FolderWriteError(NESTED_NOT_SET_UP, 409);
+  if (error.code === "23514" || error.code === "23503") return new FolderWriteError(error.message, 400);
+  return new Error(error.message);
+}
+/** PostgREST puts `in(...)` lists in the URL, so long id lists go in slices of this many. */
+const SLICE = 100;
+const slices = <T>(list: T[]) => Array.from({ length: Math.ceil(list.length / SLICE) }, (_, i) => list.slice(i * SLICE, (i + 1) * SLICE));
 /** The `site_sessions` table (migration 009) isn't there yet. */
 const missingSiteSessions = (message: string) => /(relation|table) ["']?public\.site_sessions["']?|site_sessions.*schema cache/i.test(message);
 let warnedSiteSessions = false;
@@ -46,6 +68,11 @@ function sb(): SupabaseClient {
 function must<T>(res: { data: T | null; error: { message: string } | null }): T {
   if (res.error) throw new Error(res.error.message);
   return res.data as T;
+}
+
+/** How pages are deleted — one, or a folder's contents in slices: the review rows go, everything hanging off them by its cascade. */
+async function deleteReviewRows(ids: string[]) {
+  must(await sb().from("reviews").delete().in("id", ids));
 }
 
 export const supabaseDb: DbAdapter = {
@@ -334,8 +361,14 @@ export const supabaseDb: DbAdapter = {
     return data ?? null;
   },
   async createFolder(f) {
-    const { data, error } = await sb().from("folders").insert(f).select().single<Folder>();
-    if (error) throw new Error(missingFolders(error.message) ? FOLDERS_NOT_SET_UP : error.message);
+    // a top-level folder doesn't mention parent_id, so creating one keeps working before migration 011
+    const { parent_id, ...row } = f;
+    const { data, error } = await sb()
+      .from("folders")
+      .insert(parent_id ? f : row)
+      .select()
+      .single<Folder>();
+    if (error) throw folderWriteError(error);
     return data;
   },
   async updateFolder(id, patch) {
@@ -345,13 +378,51 @@ export const supabaseDb: DbAdapter = {
       .eq("id", id)
       .select()
       .maybeSingle<Folder>();
-    if (error) throw new Error(missingFolders(error.message) ? FOLDERS_NOT_SET_UP : error.message);
+    // a move into its own subtree is refused by the migration-011 trigger, whose message is meant to be read
+    if (error) throw folderWriteError(error);
     return data ?? null;
   },
-  async deleteFolder(id) {
-    // explicit, not only the FK's `on delete set null`, so the pages are back at the root even if the constraint was created differently
-    must(await sb().from("reviews").update({ folder_id: null }).eq("folder_id", id));
+  async deleteFolder(id, tree) {
+    // the caller's read of the project's folders is the plan; nothing is read again here
+    const plan = reparentPlan(tree, id);
+    const now = new Date().toISOString();
+    // One statement moves every subfolder up — also one the caller's tree didn't know yet, which
+    // the parent_id cascade would otherwise take with the folder. Before migration 011 there is
+    // no parent_id and no subfolder, and nothing to do.
+    const moved = await sb().from("folders").update({ parent_id: plan.parent, updated_at: now }).eq("parent_id", id);
+    if (moved.error && !missingParent(moved.error.message)) throw new Error(moved.error.message);
+    // then each takes its place after the parent's own folders (PostgREST can't add an offset in one go)
+    await Promise.all(plan.folders.map(async (c) => must(await sb().from("folders").update({ position: c.position }).eq("id", c.id))));
+    // explicit, not only the FK's `on delete set null`, so the pages land in the parent rather than at the root
+    must(await sb().from("reviews").update({ folder_id: plan.parent }).eq("folder_id", id));
     must(await sb().from("folders").delete().eq("id", id));
+  },
+  async deleteFolderTree(scope) {
+    const inside = scope.levels.flat();
+    // exactly the pages the caller checked, by the same row delete as deleteReview: comments, shapes,
+    // text edits and read state go with them by their cascades
+    let pages = 0;
+    for (const ids of slices(scope.pages)) pages += must(await sb().from("reviews").delete().in("id", ids).select("id").returns<{ id: string }[]>()).length;
+    // whatever arrived inside after the check was never offered for deletion: it moves up instead
+    for (const ids of slices(inside)) {
+      must(await sb().from("reviews").update({ folder_id: scope.parent }).in("folder_id", ids));
+      const late = await sb().from("folders").update({ parent_id: scope.parent }).in("parent_id", ids).not("id", "in", `(${inside.join(",")})`);
+      if (late.error && !missingParent(late.error.message)) throw new Error(late.error.message);
+    }
+    // Deepest first, so no folder goes by the parent_id cascade before its turn. Should a page still
+    // slip in now, its folder_id is set null (root); it is never deleted.
+    let folders = 0;
+    for (const level of scope.levels) for (const ids of slices(level)) folders += must(await sb().from("folders").delete().in("id", ids).select("id").returns<{ id: string }[]>()).length;
+    return { folders, pages };
+  },
+  async countComments(reviewIds) {
+    let n = 0;
+    for (const ids of slices(reviewIds)) {
+      const { count, error } = await sb().from("comments").select("id", { count: "exact", head: true }).in("review_id", ids);
+      if (error) throw new Error(error.message);
+      n += count ?? 0;
+    }
+    return n;
   },
   async countOpenThreads(projectId) {
     const reviews = must(await sb().from("reviews").select("id").eq("project_id", projectId).returns<{ id: string }[]>());
@@ -394,7 +465,7 @@ export const supabaseDb: DbAdapter = {
     return data ?? null;
   },
   async deleteReview(id) {
-    must(await sb().from("reviews").delete().eq("id", id));
+    await deleteReviewRows([id]);
   },
 
   async listComments(reviewId) {
