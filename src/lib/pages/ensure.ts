@@ -2,7 +2,7 @@ import type { DbAdapter } from "@/lib/db/adapter";
 import { HttpError } from "@/lib/auth/server";
 import { assertCanAddPage } from "@/lib/billing/entitlements";
 import { buildTree, folderPath, nextPosition } from "@/lib/folders";
-import type { Folder, Review } from "@/lib/types";
+import type { Folder, Refiled, Review } from "@/lib/types";
 import { hostOf, newKey, newSlug } from "@/lib/util";
 import { pageIdentity, pageKey, withoutTracking, type PageIdentity } from "./key";
 import { isMatchablePage } from "./kind";
@@ -153,28 +153,59 @@ export async function addAlias(d: DbAdapter, projectId: string, url: string, pag
  * The folders a new auto page goes in, created where missing (D4). Each level
  * is looked up by its auto key first, wherever someone has moved or renamed
  * it; then a folder somebody made by hand with that name in that place is
- * taken over; only then is one created. Returns the folder the page goes in
- * and its path.
+ * taken over; only then is one created. Returns the folder the page goes in,
+ * its path, the folders made here (top level first) and the section pages
+ * moved into them — what a copy or move that files a page this way takes
+ * back on undo (`redline_unfile`).
  */
-async function fileAutoPage(d: DbAdapter, projectId: string, id: PageIdentity, userId: string): Promise<{ folderId: string | null; path: Folder[] }> {
+export async function fileAutoPage(d: DbAdapter, projectId: string, id: PageIdentity, userId: string): Promise<{ folderId: string | null; path: Folder[]; created: string[]; refiled: Refiled[] }> {
   const plan = folderPlan(id);
   let folders = await d.listFolders(projectId);
   let parent: string | null = null;
+  const created: string[] = [];
+  const refiled: Refiled[] = [];
   for (const step of plan.chain) {
-    const { folder, isNew } = await autoFolder(d, projectId, folders, step, parent, userId);
+    const { folder, isNew, made } = await autoFolder(d, projectId, folders, step, parent, userId);
     // new, taken over, or made by a request a moment ago: the list now knows it as it is
     folders = [...folders.filter((f) => f.id !== folder.id), folder];
-    if (isNew) await fileSectionPage(d, projectId, id.host, folder, userId);
+    if (made) created.push(folder.id);
+    if (isNew) refiled.push(...(await fileSectionPage(d, projectId, id.host, folder, userId)));
     parent = folder.id;
   }
   // a section's own page goes inside its folder once there is one: /shop lands in "Shop"
   const own = plan.own ? folders.find((f) => f.auto_key === plan.own) : undefined;
   if (own) parent = own.id;
-  return { folderId: parent, path: folderPath(buildTree(folders), parent) };
+  return { folderId: parent, path: folderPath(buildTree(folders), parent), created, refiled };
 }
 
-/** One level of the chain: the folder with this auto key, a same-named hand-made one here, or a new one. */
-async function autoFolder(d: DbAdapter, projectId: string, folders: Folder[], step: FolderStep, parent: string | null, userId: string): Promise<{ folder: Folder; isNew: boolean }> {
+/**
+ * Where fileAutoPage would file a page of this address, without making
+ * anything: the names of the folders, top level first — existing ones as
+ * they are called now, missing ones as they would be called. For saying it
+ * before it happens ("will be created in Gem House › Diamonds").
+ */
+export function autoPlacement(folders: readonly Folder[], id: PageIdentity): string[] {
+  const plan = folderPlan(id);
+  const names: string[] = [];
+  let parent: string | null = null;
+  let all = [...folders];
+  for (const step of plan.chain) {
+    const found = all.find((f) => f.auto_key === step.autoKey) ?? all.find((f) => !f.auto_key && (f.parent_id ?? null) === parent && f.name.trim().toLowerCase() === step.name.toLowerCase());
+    if (!found) {
+      // from here on everything is new
+      names.push(...plan.chain.slice(plan.chain.indexOf(step)).map((x) => x.name));
+      return names;
+    }
+    all = [...all.filter((f) => f.id !== found.id), { ...found, auto_key: found.auto_key ?? step.autoKey }];
+    parent = found.id;
+  }
+  const own = plan.own ? all.find((f) => f.auto_key === plan.own) : undefined;
+  if (own) parent = own.id;
+  return folderPath(buildTree(all), parent).map((f) => f.name);
+}
+
+/** One level of the chain: the folder with this auto key, a same-named hand-made one here, or a new one (`made`). */
+async function autoFolder(d: DbAdapter, projectId: string, folders: Folder[], step: FolderStep, parent: string | null, userId: string): Promise<{ folder: Folder; isNew: boolean; made?: boolean }> {
   const keyed = folders.find((f) => f.auto_key === step.autoKey);
   if (keyed) return { folder: keyed, isNew: false };
   const named = folders.find((f) => !f.auto_key && (f.parent_id ?? null) === parent && f.name.trim().toLowerCase() === step.name.toLowerCase());
@@ -195,7 +226,7 @@ async function autoFolder(d: DbAdapter, projectId: string, folders: Folder[], st
     auto_key: step.autoKey,
   };
   const created = await d.createFolder(fresh);
-  return { folder: created, isNew: created.id === fresh.id };
+  return { folder: created, isNew: created.id === fresh.id, made: created.id === fresh.id };
 }
 
 /**
@@ -203,14 +234,18 @@ async function autoFolder(d: DbAdapter, projectId: string, folders: Folder[], st
  * page moves in (`/about` into "About" when `/about/team` arrives) — only a
  * page Auto pages filed and nobody moved since. Moving changes the page's
  * folder and nothing else; its comments, drawings and copy edits stay on it.
- * Logged, like everything Auto pages does to an existing page.
+ * Logged, like everything Auto pages does to an existing page. Returns the
+ * pages moved, with where they were.
  */
-async function fileSectionPage(d: DbAdapter, projectId: string, host: string, folder: Folder, userId: string) {
+async function fileSectionPage(d: DbAdapter, projectId: string, host: string, folder: Folder, userId: string): Promise<Refiled[]> {
+  const moved: Refiled[] = [];
   for (const r of await d.listReviews(projectId)) {
     if (!movesIntoNewFolder(r) || !isMatchablePage(r)) continue;
     const id = pageIdentity(r.url);
     if (!id || id.host !== host || folderPlan(id).own !== folder.auto_key) continue;
     await d.updateReview(r.id, { folder_id: folder.id, auto_folder_id: folder.id, auto_placed: true });
     await d.appendPageEvent({ project_id: projectId, review_id: r.id, action: "page.file", actor_id: userId, details: { from: r.folder_id ?? null, to: folder.id }, at: new Date().toISOString() });
+    moved.push({ id: r.id, from: r.folder_id ?? null, auto_from: r.auto_folder_id ?? null, auto_placed: Boolean(r.auto_placed), to: folder.id });
   }
+  return moved;
 }

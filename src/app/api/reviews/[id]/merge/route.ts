@@ -21,7 +21,7 @@ export const GET = guarded(async (req: NextRequest, ctx: RouteContext<"/api/revi
 
 /**
  * POST { into, include_dev?, confirm? } — merge this page into `into`:
- * everything moves there and this page goes to "Merged pages", from where the
+ * everything moves there and this page goes to "Moved away", from where the
  * merge can be undone. `confirm: true` is needed when the addresses differ
  * (409 `needs_confirm` until then). See lib/pages/merge.ts.
  */

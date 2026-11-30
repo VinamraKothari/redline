@@ -4,9 +4,9 @@ import { expect, test, type APIRequestContext } from "@playwright/test";
 import { FIXTURE, pointIn, settle, signIn } from "./helpers";
 
 /**
- * Merging pages (docs/auto-pages.md, "Merge"; owner's decisions D1, D5, D8):
- * everything on a page moves onto another, the merged page waits in "Merged
- * pages" with Undo, and nothing is lost on the way — the tests compare row
+ * Merging pages (docs/auto-pages.md, "Copy or move"; owner's decisions D1, D5, D8):
+ * everything on a page moves onto another, the merged page waits in "Moved
+ * away" with Undo, and nothing is lost on the way — the tests compare row
  * ids, not just counts. Against the local store, which implements what
  * migration 012's `redline_merge_pages` / `redline_unmerge_pages` do in SQL
  * (those are exercised on a scratch Postgres separately).
@@ -246,7 +246,7 @@ test("merge refuses another website (staging vs live), warns about another addre
   }
   const warn = (await (await preview(page.request, silver.id, gold.id)).json()) as Preview;
   expect(warn.same_address).toBe(false);
-  expect(warn.warning).toContain("have different addresses");
+  expect(warn.warning).toBe("Comments made on /shop/rings/silver-ring will show on “Gold” (/shop/rings/gold-ring) — pins may land on the wrong elements.");
   const unconfirmed = await merge(page.request, silver.id, gold.id);
   expect(unconfirmed.status()).toBe(409);
   expect(await unconfirmed.json()).toMatchObject({ needs_confirm: true });
@@ -292,6 +292,12 @@ test("cross-project merge needs edit access to both projects; the tab goes along
   const eddie = await signIn(ed, `Eddie ${RUN}`);
   await invite(page.request, p1, eddie.email, "edit");
   await invite(page.request, p2, eddie.email, "view");
+  // another address in another project: only a page picked on purpose, after the warning
+  const silverThere = await addPage(page.request, p2, SILVER, { title: "Silver" });
+  expect(((await (await preview(page.request, source.id, silverThere.id)).json()) as Preview).warning).toBe("Comments made on /shop/rings/gold-ring will show on “Silver” (/shop/rings/silver-ring) — pins may land on the wrong elements.");
+  const unconfirmed = await merge(page.request, source.id, silverThere.id);
+  expect(unconfirmed.status()).toBe(409);
+  expect(await unconfirmed.json()).toMatchObject({ needs_confirm: true });
   // a viewer of the target's project can't put comments there; a stranger to it doesn't even see it
   const asViewer = await merge(ed.request, source.id, target.id);
   expect(asViewer.status()).toBe(403);
@@ -317,7 +323,7 @@ test("cross-project merge needs edit access to both projects; the tab goes along
   await ctx.close();
 });
 
-test("Delete permanently from Merged pages: admins (and whoever added the page) only, behind a confirmation; what was merged stays on the target", async ({ page, browser }) => {
+test("Delete permanently from Moved away: admins (and whoever added the page) only, behind a confirmation; what was merged stays on the target", async ({ page, browser }) => {
   await signIn(page, `Mira ${RUN}`);
   const p = await newProject(page.request, `Merge purge ${RUN}`);
   const target = await addPage(page.request, p, GOLD, { title: "Rings" });
@@ -336,15 +342,15 @@ test("Delete permanently from Merged pages: admins (and whoever added the page) 
   expect(refused.status()).toBe(403);
   expect((await mergedList(page.request, p))[0]).toMatchObject({ can_delete: true, left: { comments: 0, copy: 1 } });
 
-  // the dialog: Merged pages (1) → Delete permanently… → the confirmation says what goes and what stays
+  // the dialog: Moved away (1) → Delete permanently… → the confirmation says what goes and what stays
   await page.goto(`/p/${p}`);
-  await page.getByRole("button", { name: "Merged pages (1)" }).click();
-  const dialog = page.getByRole("dialog", { name: "Merged pages" });
+  await page.getByRole("button", { name: "Moved away (1)" }).click();
+  const dialog = page.getByRole("dialog", { name: "Moved away" });
   await dialog.getByRole("button", { name: "Delete permanently…" }).click();
   await expect(dialog.getByTestId("purge-confirm")).toContainText("Delete “Rings (old)” for good? What stayed on it — 1 copy change — is deleted with it. What was merged into “Rings” stays there. This can't be undone.");
   await dialog.getByRole("button", { name: "Delete permanently", exact: true }).click();
   await expect(dialog.getByText("“Rings (old)” was deleted.")).toBeVisible();
-  await expect(dialog.getByText("No merged pages left.")).toBeVisible();
+  await expect(dialog.getByText("Nothing moved away is left to undo.")).toBeVisible();
   const store = await readStore();
   expect(store.reviews[source.id]).toBeUndefined();
   expect(store.textEdits[stays.id]).toBeUndefined();
@@ -366,7 +372,7 @@ test("merged pages never count toward the plan limit; bringing one back needs ro
   await addPage(page.request, p, `${SITE}/education/diamonds`);
   const count = async () => ((await (await page.request.get("/api/projects")).json()).projects as { id: string; review_count: number }[]).find((x) => x.id === p)?.review_count;
   expect(await count()).toBe(3);
-  // undo would make it four: the upgrade dialog's 402, and the page waits in Merged pages, untouched
+  // undo would make it four: the upgrade dialog's 402, and the page waits in Moved away, untouched
   const full = await page.request.post(`/api/merges/${m.id}/undo`);
   expect(full.status()).toBe(402);
   expect(await full.json()).toMatchObject({ upgrade: true, error: "The Free plan includes 3 pages per project. Delete or merge a page, or upgrade to Pro, to bring “Silver Ring” back." });
@@ -378,7 +384,7 @@ test("merged pages never count toward the plan limit; bringing one back needs ro
   expect(await count()).toBe(3);
 });
 
-test("“Delete everything inside” a folder never deletes a merged page filed in it: it stays in Merged pages, moved up with the folder's other leftovers", async ({ page }) => {
+test("“Delete everything inside” a folder never deletes a merged page filed in it: it stays in Moved away, moved up with the folder's other leftovers", async ({ page }) => {
   await signIn(page, `Mira ${RUN}`);
   const p = await newProject(page.request, `Merge folder ${RUN}`);
   const shop = (await (await page.request.post(`/api/projects/${p}/folders`, { data: { name: "Shop" } })).json()).folder as { id: string };
@@ -420,11 +426,11 @@ test("two people merging A into B and B into A at once: one merge happens, the o
   expect([store.comments[ca.id].review_id, store.comments[cb.id].review_id]).toEqual([kept, kept]);
 });
 
-test("UI: the card's menu merges into the page at the same address — the summary says what moves, the notice undoes; old links follow; Merged pages undoes", async ({ page }) => {
+test("UI: “Copy or move to…” in this project merges into the page at the same address — the notice undoes; old links follow; Moved away undoes; a specific page only on purpose, with the warning at another address", async ({ page }) => {
   await signIn(page, `Mira ${RUN}`);
   const p = await newProject(page.request, `Merge UI ${RUN}`);
   const target = await addPage(page.request, p, GOLD, { title: "Rings" });
-  await addPage(page.request, p, SILVER, { title: "Silver" });
+  const silverId = (await addPage(page.request, p, SILVER, { title: "Silver" })).id;
   await addPage(page.request, p, OTHER + "/shop", { title: "Shop on the other host" });
   const source = await duplicate(page.request, p, GOLD, "Rings (old)");
   const c1 = await comment(page.request, source.id, "Thread one");
@@ -435,27 +441,90 @@ test("UI: the card's menu merges into the page at the same address — the summa
   await page.goto(`/p/${p}`);
   const card = page.locator(`[data-testid="page-tile"][data-review-id="${source.id}"]`);
   await card.getByRole("button", { name: "Options for Rings (old)" }).click();
-  await page.getByRole("menuitem", { name: "Merge into another page…" }).click();
-  let dialog = page.getByRole("dialog", { name: "Merge “Rings (old)” into…" });
-  const targets = dialog.getByTestId("merge-targets");
+  await expect(page.getByRole("menuitem", { name: "Merge into another page…" })).toHaveCount(0);
+  await expect(page.getByRole("menuitem", { name: "Move to project…" })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "Copy or move to…" }).click();
+  let dialog = page.getByRole("dialog", { name: "Copy or move “Rings (old)” to…" });
+  await dialog.getByRole("radio", { name: `Merge UI ${RUN}` }).click();
+  await dialog.getByRole("button", { name: "Next" }).click();
+  dialog = page.getByRole("dialog", { name: "Merge “Rings (old)”" });
+  await expect(dialog.getByTestId("transfer-where")).toHaveText("“Rings” has the same address in this project. Everything on “Rings (old)” moves onto it, and “Rings (old)” goes to Moved away.");
+  await expect(dialog.getByTestId("transfer-counts")).toHaveText("Moves 3 comments (1 reply) and 1 drawing.");
+  // no copy within a project: one page per address
+  await expect(dialog.getByRole("radio")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Merge into “Rings”" }).click();
+  await expect(page.getByTestId("transfer-done")).toContainText(`Moved everything on “Rings (old)” onto “Rings” in Merge UI ${RUN}.`);
+  await expect(card).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Moved away (1)" })).toBeVisible();
+
+  // the notice's Undo brings it back
+  await page.getByTestId("transfer-done").getByRole("button", { name: "Undo" }).click();
+  await expect(card).toBeVisible();
+  await expect(page.getByRole("button", { name: /Moved away/ })).toHaveCount(0);
+  expect((await readStore()).comments[c1.id].review_id).toBe(source.id);
+
+  // a specific page instead, on purpose: “Choose another page instead…” goes back to step 1 with the pages open — nothing picked
+  await card.getByRole("button", { name: "Options for Rings (old)" }).click();
+  await page.getByRole("menuitem", { name: "Copy or move to…" }).click();
+  dialog = page.getByRole("dialog", { name: "Copy or move “Rings (old)” to…" });
+  await dialog.getByRole("radio", { name: `Merge UI ${RUN}` }).click();
+  await dialog.getByRole("button", { name: "Next" }).click();
+  await page.getByTestId("transfer-choose-other").click();
+  dialog = page.getByRole("dialog", { name: "Copy or move “Rings (old)” to…" });
+  const targets = dialog.getByTestId("transfer-pages").getByTestId("merge-targets");
   await expect(targets.getByText("Same address", { exact: true })).toBeVisible();
+  await expect(dialog.locator("input:checked")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Next" })).toBeDisabled();
   await expect(targets.locator(`[data-review-id="${source.id}"]`)).toContainText("this page");
   await expect(targets.locator('[data-review-id]').filter({ hasText: "Shop on the other host" })).toContainText("other website");
   await expect(targets.locator('[data-review-id]').filter({ hasText: "Shop on the other host" }).locator("input")).toBeDisabled();
+  await expect(targets.getByText("Other projects")).toBeVisible();
+  await targets.locator(`[data-review-id="${silverId}"]`).first().click();
+  await dialog.getByRole("button", { name: "Next" }).click();
+  dialog = page.getByRole("dialog", { name: "Copy to “Silver”" });
+  await expect(dialog.getByTestId("transfer-warning")).toHaveText("Comments made on /shop/rings/gold-ring will show on “Silver” (/shop/rings/silver-ring) — pins may land on the wrong elements.");
+  // a different address in the same project, picked on purpose: the copy goes onto it, and the notice removes the copies
+  await dialog.getByRole("button", { name: "Copy anyway: comments made on /shop/rings/gold-ring will show on “Silver” (/shop/rings/silver-ring) — pins may land on the wrong elements" }).click();
+  await expect(page.getByTestId("transfer-done")).toContainText(`Copied 3 comments and 1 drawing to “Silver” in Merge UI ${RUN}.`);
+  let store = await readStore();
+  expect(Object.values(store.comments).filter((c) => c.review_id === silverId).map((c) => c.body).sort()).toEqual(["A reply", "Thread one", "Thread two"]);
+  expect(store.comments[c1.id].review_id).toBe(source.id);
+  await page.getByTestId("transfer-done").getByRole("button", { name: "Undo" }).click();
+  await expect.poll(async () => Object.values((await readStore()).comments).filter((c) => c.review_id === silverId).length).toBe(0);
+  // and moved there instead: never picked for you, the warning again, “Move anyway”; the notice undoes it
+  await card.getByRole("button", { name: "Options for Rings (old)" }).click();
+  await page.getByRole("menuitem", { name: "Copy or move to…" }).click();
+  dialog = page.getByRole("dialog", { name: "Copy or move “Rings (old)” to…" });
+  await dialog.getByTestId("transfer-pick-page").click();
+  await expect(dialog.locator("input:checked")).toHaveCount(0);
+  await targets.locator(`[data-review-id="${silverId}"]`).first().click();
+  await dialog.getByRole("button", { name: "Next" }).click();
+  await page.getByRole("dialog").getByRole("radio", { name: "Move" }).click();
+  dialog = page.getByRole("dialog", { name: "Move to “Silver”" });
+  await expect(dialog.getByTestId("transfer-warning")).toHaveText("Comments made on /shop/rings/gold-ring will show on “Silver” (/shop/rings/silver-ring) — pins may land on the wrong elements.");
+  await dialog.getByRole("button", { name: "Move anyway: comments made on /shop/rings/gold-ring will show on “Silver” (/shop/rings/silver-ring) — pins may land on the wrong elements" }).click();
+  await expect(page.getByTestId("transfer-done")).toContainText(`Moved everything on “Rings (old)” onto “Silver” in Merge UI ${RUN}.`);
+  store = await readStore();
+  expect(store.comments[c1.id].review_id).toBe(silverId);
+  expect(store.reviews[source.id].merged_into).toBe(silverId);
+  await page.getByTestId("transfer-done").getByRole("button", { name: "Undo" }).click();
+  await expect(card).toBeVisible();
+  expect((await readStore()).comments[c1.id].review_id).toBe(source.id);
+
+  // the page at the same address, picked as a page: no warning; move merges onto it
+  await card.getByRole("button", { name: "Options for Rings (old)" }).click();
+  await page.getByRole("menuitem", { name: "Copy or move to…" }).click();
+  dialog = page.getByRole("dialog", { name: "Copy or move “Rings (old)” to…" });
+  await dialog.getByTestId("transfer-pick-page").click();
   await targets.locator(`[data-review-id="${target.id}"]`).first().click();
   await dialog.getByRole("button", { name: "Next" }).click();
-  dialog = page.getByRole("dialog", { name: "Merge “Rings (old)” into “Rings”?" });
-  await expect(dialog.getByTestId("merge-sentence")).toHaveText("Moves 3 comments (1 reply) and 1 drawing from “Rings (old)” into “Rings”. “Rings (old)” goes to Merged pages — you can undo this.");
-  await dialog.getByRole("button", { name: "Merge", exact: true }).click();
-  await expect(page.getByTestId("merge-done")).toContainText("Merged “Rings (old)” into “Rings”.");
-  await expect(card).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Merged pages (1)" })).toBeVisible();
-
-  // the notice's Undo brings it back
-  await page.getByTestId("merge-done").getByRole("button", { name: "Undo" }).click();
+  dialog = page.getByRole("dialog", { name: "Copy to “Rings”" });
+  await expect(dialog.getByTestId("transfer-warning")).toHaveCount(0);
+  await dialog.getByRole("radio", { name: "Move" }).click();
+  await page.getByRole("dialog", { name: "Move to “Rings”" }).getByRole("button", { name: "Move everything onto “Rings”" }).click();
+  await expect(page.getByTestId("transfer-done")).toContainText(`Moved everything on “Rings (old)” onto “Rings” in Merge UI ${RUN}.`);
+  await page.getByTestId("transfer-done").getByRole("button", { name: "Undo" }).click();
   await expect(card).toBeVisible();
-  await expect(page.getByRole("button", { name: /Merged pages/ })).toHaveCount(0);
-  expect((await readStore()).comments[c1.id].review_id).toBe(source.id);
 
   // again, and this time an old link to the merged page (with ?c=) opens the target with that thread
   const m = await merged(page.request, source.id, target.id);
@@ -464,10 +533,10 @@ test("UI: the card's menu merges into the page at the same address — the summa
   await expect(page.locator("aside").getByText("Thread one")).toBeVisible();
   await expect(page.getByText("“Rings (old)” was merged into this page.")).toBeVisible();
 
-  // Merged pages: where it went, what moved, Undo merge
+  // Moved away: where it went, what moved, Undo merge
   await page.goto(`/p/${p}`);
-  await page.getByRole("button", { name: "Merged pages (1)" }).click();
-  const list = page.getByRole("dialog", { name: "Merged pages" });
+  await page.getByRole("button", { name: "Moved away (1)" }).click();
+  const list = page.getByRole("dialog", { name: "Moved away" });
   await expect(list.getByTestId("merged-page")).toContainText(/Merged just now by .+ into Rings/);
   await expect(list.getByTestId("merged-page")).toContainText("moved 3 comments and 1 drawing");
   await list.getByRole("button", { name: "Undo merge" }).click();
@@ -493,10 +562,10 @@ test("UI: “Merge pages…” on a selection picks the page to keep; ?merge= op
   await dialog.getByTestId("merge-targets").locator(`[data-review-id="${gold.id}"]`).click();
   await dialog.getByRole("button", { name: "Next" }).click();
   dialog = page.getByRole("dialog", { name: "Merge “Silver” into “Gold”?" });
-  await expect(dialog.getByTestId("merge-warning")).toContainText("have different addresses");
+  await expect(dialog.getByTestId("merge-warning")).toHaveText("Comments made on /shop/rings/silver-ring will show on “Gold” (/shop/rings/gold-ring) — pins may land on the wrong elements.");
   await expect(dialog.getByTestId("merge-conflicts")).toContainText("1 copy change stays on “Silver”, because “Gold” already changes the same text:");
-  await expect(dialog.getByTestId("merge-sentence")).toHaveText("Moves 1 comment from “Silver” into “Gold”. “Silver” goes to Merged pages — you can undo this.");
-  await dialog.getByRole("button", { name: "Merge anyway" }).click();
+  await expect(dialog.getByTestId("merge-sentence")).toHaveText("Moves 1 comment from “Silver” into “Gold”. “Silver” goes to Moved away — you can undo this.");
+  await dialog.getByRole("button", { name: "Merge anyway: comments made on /shop/rings/silver-ring will show on “Gold” (/shop/rings/gold-ring) — pins may land on the wrong elements" }).click();
   await expect(page.getByTestId("merge-done")).toContainText("Merged “Silver” into “Gold”.");
   await expect(page.locator(`[data-testid="page-tile"][data-review-id="${silver.id}"]`)).toHaveCount(0);
   const undone = page.waitForResponse((r) => /\/api\/merges\/[^/]+\/undo$/.test(r.url()) && r.request().method() === "POST");
@@ -506,10 +575,16 @@ test("UI: “Merge pages…” on a selection picks the page to keep; ?merge= op
   await expect(page.locator(`[data-testid="page-tile"][data-review-id="${silver.id}"]`)).toBeVisible();
   expect((await readStore()).reviews[silver.id].archived_at ?? null).toBeNull();
 
-  // a link from elsewhere (the workspace's duplicate chip) opens the dialog for that page, once
+  // a link from elsewhere (the workspace's duplicate chip) opens the dialog for that page, once — offering only
+  // this project's pages at the same address: Gold is at another address, so nothing can be picked
   await page.goto(`/p/${p}?merge=${silver.id}`);
-  await expect(page.getByRole("dialog", { name: "Merge “Silver” into…" })).toBeVisible();
+  dialog = page.getByRole("dialog", { name: "Merge “Silver” into…" });
+  await expect(dialog).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`/p/${p}$`));
+  await expect(dialog.getByTestId("merge-targets")).toContainText("No other page in this project has this address any more.");
+  await expect(dialog.locator(`[data-review-id="${gold.id}"]`)).toHaveCount(0);
+  await expect(dialog.getByText("Other projects")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Next" })).toBeDisabled();
 });
 
 test("open workspaces follow: one on the merged page goes to the target, one on the target shows the moved pins", async ({ page, browser }) => {
@@ -647,7 +722,7 @@ test("“Merge pages…” with a page of another website among the selection: e
   await page.getByRole("button", { name: "Next" }).click();
   const dialog = page.getByRole("dialog", { name: "Merge “Beta” into “Alpha”?" });
   await expect(dialog.getByText(`“Gamma” can't be merged: These pages are on different websites (${new URL(OTHER).host} and ${new URL(SITE).host}), so they can't be merged — each website keeps its own comments.`)).toBeVisible();
-  await expect(dialog.getByTestId("merge-sentence")).toHaveText("Moves 1 comment from “Beta” into “Alpha”. “Beta” goes to Merged pages — you can undo this.");
+  await expect(dialog.getByTestId("merge-sentence")).toHaveText("Moves 1 comment from “Beta” into “Alpha”. “Beta” goes to Moved away — you can undo this.");
   await dialog.getByRole("button", { name: "Merge anyway" }).click();
   await expect(page.getByTestId("merge-done")).toContainText("Merged “Beta” into “Alpha”.");
   const store = await readStore();
@@ -696,6 +771,9 @@ test("the workspace says when two pages share the address on screen, and opens t
   const targets = page.getByRole("dialog", { name: "Merge “Rings (old)” into…" }).getByTestId("merge-targets");
   await expect(targets.getByText("Same address", { exact: true })).toBeVisible();
   await expect(targets.locator(`[data-review-id="${target.id}"]`).first()).toBeVisible();
+  // only the page at this address: not Silver (another address), not the folders, not other projects
+  await expect(targets.locator("[data-review-id]")).toHaveCount(1);
+  await expect(targets.getByText("Other projects")).toHaveCount(0);
   // a viewer sees no chip; nor does anyone once the two are one
   const ctx = await browser.newContext();
   const vis = await ctx.newPage();

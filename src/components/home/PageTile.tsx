@@ -3,7 +3,7 @@
 import { memo, useEffect, useRef, useState, type DragEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AppWindow, Check, ExternalLink, Folder as FolderIcon, FolderInput, Globe, ImageDown, Layers, Merge, MoreHorizontal, Pencil, Snowflake, Trash2 } from "lucide-react";
+import { AppWindow, ArrowRightLeft, Check, ExternalLink, Folder as FolderIcon, FolderInput, Globe, ImageDown, Layers, Merge, MoreHorizontal, Pencil, Snowflake, Trash2 } from "lucide-react";
 import { ContextMenu, IconButton, Input, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/primitives";
 import { api } from "@/lib/api";
 import type { PublicReview } from "@/lib/review";
@@ -42,6 +42,7 @@ export const PageTile = memo(function PageTile({
   onRequestMove,
   onRequestTab,
   onRequestMerge,
+  onRequestTransfer,
   onDelete,
   mayDelete,
   onChanged,
@@ -70,8 +71,10 @@ export const PageTile = memo(function PageTile({
   onRequestMove: (id: string) => void;
   /** "Make this a tab of…" — given only when this page could become a saved state of another (a frozen page without tabs of its own) */
   onRequestTab?: (id: string) => void;
-  /** "Merge into another page…" — given to editors once the database can merge (migration 012) */
+  /** "Merge into another page…" — given to editors once the database can merge (migration 012), until it can copy and move (013) */
   onRequestMerge?: (id: string) => void;
+  /** "Copy or move to…" (migration 013) — in place of "Move to project…" and "Merge into another page…" */
+  onRequestTransfer?: (id: string) => void;
   /** delete (already confirmed) — the project page's bulk delete, so one page and many behave alike */
   onDelete: (ids: string[], states: StatesChoice) => void;
   /** may this person delete that saved state with the page ("Delete them too") */
@@ -166,9 +169,15 @@ export const PageTile = memo(function PageTile({
               <FolderIcon size={13} /> Move to folder…
             </MenuItem>
           )}
-          <MenuItem onSelect={() => setMovingToProject(true)}>
-            <FolderInput size={13} /> Move to project…
-          </MenuItem>
+          {onRequestTransfer ? (
+            <MenuItem onSelect={() => onRequestTransfer(r.id)}>
+              <ArrowRightLeft size={13} /> Copy or move to…
+            </MenuItem>
+          ) : (
+            <MenuItem onSelect={() => setMovingToProject(true)}>
+              <FolderInput size={13} /> Move to project…
+            </MenuItem>
+          )}
           {onRequestTab && (
             <MenuItem onSelect={() => onRequestTab(r.id)}>
               <Layers size={13} /> Make this a tab of…
@@ -352,7 +361,7 @@ export const PageTile = memo(function PageTile({
         {items}
       </ContextMenu>
       {deleting && <DeletePagesDialog selected={1} deletable={[r]} statesOf={() => states} mayDelete={mayDelete} onClose={() => setDeleting(false)} onDelete={onDelete} />}
-      {movingToProject && <MoveToProjectDialog reviews={[r]} onClose={() => setMovingToProject(false)} onMoved={onChanged} onError={onError} />}
+      {movingToProject && <MoveToProjectDialog reviews={[r]} undoable={false} onClose={() => setMovingToProject(false)} onMoved={onChanged} onError={onError} />}
     </li>
   );
 });

@@ -10,13 +10,15 @@ import { announceMerge } from "@/lib/realtime";
 import { folderPath, type FolderTree } from "@/lib/folders";
 import { pageIdentity, pageKey } from "@/lib/pages/key";
 import type { MergedPage, MergePreview } from "@/lib/pages/merge";
+import type { MovedAway } from "@/lib/pages/transfer";
+import { undoneSentence } from "./TransferDialog";
 import type { PublicReview } from "@/lib/review";
 import { cn, timeAgo } from "@/lib/util";
 
 /**
- * Merging pages (docs/auto-pages.md, "Merge"): pick the page to keep, see
- * exactly what moves, merge; the merged page goes to "Merged pages", from
- * where the merge is undone or the page deleted for good.
+ * Merging pages (docs/auto-pages.md, "Copy or move"): pick the
+ * page to keep, see exactly what moves, merge; the merged page goes to
+ * "Moved away", from where the merge is undone or the page deleted for good.
  */
 
 /** The project page with the merge dialog open for `reviewId` — for links from elsewhere (the workspace's "2 pages share this address" chip). */
@@ -75,6 +77,9 @@ function whyNot(c: Candidate, sources: readonly Candidate[]): { note: string; hi
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** "Comments made on /a will show on “B” (/b) — …." as the end of a button's label: "comments made on /a will show on …" */
+const consequence = (warning: string) => warning.charAt(0).toLowerCase() + warning.slice(1).replace(/\.$/, "");
 
 /** "12 comments (4 replies), 3 drawings, 2 copy changes and 1 saved state" — empty when nothing moves. */
 function movesList(m: { comments: number; replies: number; drawings: number; copy: number; states: number }): string {
@@ -149,24 +154,31 @@ function withStates<T extends Candidate>(pages: readonly T[], all: readonly T[])
 }
 
 /**
- * "Merge into another page…" (one page) or "Merge pages…" (a selection:
- * pick the page to keep). Step 1 picks the page that stays — this project
- * first, pages at the same address at the top, then its folders; then the
- * other projects the caller can edit. Step 2 says exactly what moves, asks
- * about developer comments, warns about different addresses and lists copy
- * changes that stay behind; then it merges.
+ * "Merge…" for one page (the workspace's "2 pages share this address" chip)
+ * or "Merge pages…" (a selection: pick the page to keep). Step 1 picks the
+ * page that stays — pages at the same address at the top, then the
+ * project's folders, then other projects; nothing is picked for you. Step 2 says exactly what moves, asks about developer comments, warns about
+ * different addresses and lists copy changes that stay behind; then it merges.
  */
 export function MergeDialog({
   projectId,
   sources,
   pages,
   tree,
+  sameAddressOnly = false,
   onClose,
   onMerged,
 }: {
   projectId: string;
   /** the page(s) to merge; with several, one of them is picked to keep */
   sources: readonly PublicReview[];
+  /**
+   * Only the other pages of this project at the same address can be picked —
+   * the workspace's "2 pages share this address" chip, which is about exactly
+   * those. Another address or project is for "Copy or move to…", with its
+   * warning.
+   */
+  sameAddressOnly?: boolean;
   /** every page of this project, saved states included */
   pages: readonly PublicReview[];
   tree: FolderTree;
@@ -208,7 +220,7 @@ export function MergeDialog({
         done.push({ id: m.id, source: s.id, sourceTitle: s.title });
         void announceMerge({ source: s.id, target: target.id });
       } catch (e) {
-        setError(done.length ? `${(e as Error).message} (${plural(done.length, "page")} merged before that — see Merged pages.)` : (e as Error).message);
+        setError(done.length ? `${(e as Error).message} (${plural(done.length, "page")} merged before that — see Moved away.)` : (e as Error).message);
         break;
       }
     }
@@ -230,8 +242,10 @@ export function MergeDialog({
   const description =
     step === "pick"
       ? pickOne
-        ? "Pick the page that stays. The others move onto it with all their comments and go to Merged pages."
-        : "Pick the page that stays. Everything on this page moves onto it, and this page goes to Merged pages."
+        ? "Pick the page that stays. The others move onto it with all their comments and go to Moved away."
+        : sameAddressOnly
+          ? "Pick the page at this address that stays. Everything on this page moves onto it, and this page goes to Moved away. (For a page at another address or in another project, use “Copy or move to…” on its card.)"
+          : "Pick the page that stays. Everything on this page moves onto it, and this page goes to Moved away."
       : undefined;
 
   return (
@@ -247,7 +261,7 @@ export function MergeDialog({
                 })}
               </ul>
             ) : (
-              <TargetPicker projectId={projectId} source={sources[0]} pages={pages} tree={tree} chosen={target?.id ?? null} onPick={setTarget} />
+              <TargetPicker projectId={projectId} source={sources[0]} pages={pages} tree={tree} chosen={target?.id ?? null} onPick={setTarget} sameAddressOnly={sameAddressOnly} />
             )}
             <div className="mt-4 flex justify-end gap-2">
               <Button variant="secondary" onClick={onClose}>
@@ -270,12 +284,12 @@ export function MergeDialog({
                 {error}
               </p>
             )}
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
               <Button variant="secondary" disabled={busy} onClick={() => setStep("pick")}>
                 Back
               </Button>
-              <Button variant="primary" disabled={!previews || !ok.length || busy} onClick={() => void merge()}>
-                <Merge size={13} /> {busy ? "Merging…" : warnings.length ? "Merge anyway" : "Merge"}
+              <Button variant="primary" disabled={!previews || !ok.length || busy} onClick={() => void merge()} className={cn("max-w-full", warnings.length === 1 && "h-auto min-h-8 py-1.5 text-left")}>
+                <Merge size={13} className="shrink-0" /> <span className={warnings.length === 1 ? "whitespace-normal" : undefined}>{busy ? "Merging…" : warnings.length === 1 ? `Merge anyway: ${consequence(warnings[0])}` : warnings.length ? "Merge anyway" : "Merge"}</span>
               </Button>
             </div>
           </div>
@@ -315,7 +329,7 @@ function Summary({
   const one = merging.length === 1;
   const from = one ? `“${merging[0].title}”` : `${plural(merging.length, "page")} (${merging.map((s) => `“${s.title}”`).join(", ")})`;
   const list = movesList(moves);
-  const goes = one ? `“${merging[0].title}” goes to Merged pages — you can undo this.` : "They go to Merged pages — you can undo each merge there.";
+  const goes = one ? `“${merging[0].title}” goes to Moved away — you can undo this.` : "They go to Moved away — you can undo each merge there.";
   return (
     <div className="flex flex-col gap-3 text-[13px] leading-snug text-ink">
       {merging.length > 0 && (
@@ -338,9 +352,10 @@ function Summary({
         </label>
       )}
       {warnings.map((w) => (
-        <p key={w} data-testid="merge-warning" className="flex items-start gap-2 rounded-lg bg-[color-mix(in_srgb,var(--amber)_10%,var(--panel))] px-3 py-2.5 text-[12.5px] text-ink">
-          <AlertTriangle size={14} className="mt-px shrink-0 text-amber" />
-          <span>{w}</span>
+        // another address: said plainly and in red, as in "Copy or move to…" — the pins were placed on another page
+        <p key={w} role="alert" className="flex items-start gap-2 rounded-lg bg-red-soft px-3 py-2.5 text-[12.5px] text-ink">
+          <AlertTriangle size={14} className="mt-px shrink-0 text-red" />
+          <span data-testid="merge-warning">{w}</span>
         </p>
       ))}
       {conflicts.length > 0 && (
@@ -372,14 +387,20 @@ function Summary({
 /** Up to this many folders the picker's tree opens fully. */
 const OPEN_ALL_UP_TO = 40;
 
-/** Step 1 for one page: this project (same address first, then the folders), then the other projects. */
-function TargetPicker({
+/**
+ * Picking one page for one page's markup: this project (same address first,
+ * then the folders), then the other projects the caller can edit. Nothing is
+ * picked for you. Step 1 of the merge dialog, and "a specific page" in
+ * "Copy or move to…" (TransferDialog).
+ */
+export function TargetPicker({
   projectId,
   source,
   pages,
   tree,
   chosen,
   onPick,
+  sameAddressOnly = false,
 }: {
   projectId: string;
   source: PublicReview;
@@ -387,6 +408,8 @@ function TargetPicker({
   tree: FolderTree;
   chosen: string | null;
   onPick: (c: Candidate & { project_id: string }) => void;
+  /** only this project's other pages at the same address (the merge from the workspace's chip) */
+  sameAddressOnly?: boolean;
 }) {
   const key = pageKey(source.url);
   const [open, setOpen] = useState<ReadonlySet<string>>(() => (tree.byId.size <= OPEN_ALL_UP_TO ? new Set(tree.byId.keys()) : new Set(folderPath(tree, source.folder_id ?? null).map((f) => f.id))));
@@ -440,6 +463,13 @@ function TargetPicker({
     );
   }
 
+  if (sameAddressOnly)
+    return (
+      <ul data-testid="merge-targets" className="flex max-h-[52vh] flex-col gap-1 overflow-y-auto p-0.5">
+        <SectionLabel>Same address</SectionLabel>
+        {same.length ? same.map((p) => row(p, 0, projectId, true)) : <li className="px-1 text-[12.5px] text-ink-2">No other page in this project has this address any more.</li>}
+      </ul>
+    );
   return (
     <ul data-testid="merge-targets" className="flex max-h-[52vh] flex-col gap-1 overflow-y-auto p-0.5">
       {same.length > 0 && (
@@ -518,17 +548,26 @@ function OtherProjects({ projectId, source, chosen, onPick }: { projectId: strin
   );
 }
 
-/** "Merged pages": each merged page, where it went, what moved and stayed; Undo merge, and Delete permanently for admins (and whoever added it). */
-export function MergedPagesDialog({ projectId, onClose, onChanged }: { projectId: string; onClose: () => void; onChanged: () => void }) {
+/**
+ * "Moved away": each merged page — where it went, what moved and stayed; Undo
+ * merge, and Delete permanently for admins (and whoever added it) — and each
+ * page moved to another project, with Undo move.
+ */
+export function MovedAwayDialog({ projectId, onClose, onChanged }: { projectId: string; onClose: () => void; onChanged: () => void }) {
   // fetched when the dialog opens (the project page only knows how many there are), and after each change here
   const [pages, setPages] = useState<MergedPage[] | null>(null);
+  const [moved, setMoved] = useState<MovedAway[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
   useEffect(() => {
     let live = true;
     mergeApi
       .list(projectId)
-      .then((r) => live && setPages(r.pages))
+      .then((r) => {
+        if (!live) return;
+        setPages(r.pages);
+        setMoved(r.moved);
+      })
       .catch((e: Error) => live && setLoadError(e.message));
     return () => {
       live = false;
@@ -558,6 +597,19 @@ export function MergedPagesDialog({ projectId, onClose, onChanged }: { projectId
     setBusy(null);
   }
 
+  async function moveBack(m: MovedAway) {
+    setBusy(m.id);
+    setNote(null);
+    try {
+      const { merge } = await mergeApi.undo(m.id);
+      setNote({ id: m.id, text: undoneSentence(merge, m.page.title, "this project") });
+      changed();
+    } catch (e) {
+      setNote({ id: m.id, text: (e as Error).message, error: true });
+    }
+    setBusy(null);
+  }
+
   async function purge(p: MergedPage) {
     setBusy(p.id);
     setNote(null);
@@ -574,8 +626,8 @@ export function MergedPagesDialog({ projectId, onClose, onChanged }: { projectId
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent title="Merged pages" description="Pages whose comments were merged into another page. They're kept here until you undo the merge or delete them." width={540}>
-        {note && !pages?.some((p) => p.id === note.id) && (
+      <DialogContent title="Moved away" description="Pages whose markup was merged into another page — kept here until you undo the merge or delete them — and pages moved to another project." width={540}>
+        {note && !pages?.some((p) => p.id === note.id) && !moved.some((m) => m.id === note.id) && (
           <p role="status" className={cn("mb-2 text-[12.5px]", note.error ? "text-red-ink" : "text-ink-2")}>
             {note.text}
           </p>
@@ -586,10 +638,51 @@ export function MergedPagesDialog({ projectId, onClose, onChanged }: { projectId
           </p>
         ) : !pages ? (
           <div className="h-16 animate-pulse rounded-lg bg-hover" />
-        ) : pages.length === 0 ? (
-          <p className="text-[13px] text-ink-2">No merged pages left.</p>
+        ) : pages.length === 0 && moved.length === 0 ? (
+          <p className="text-[13px] text-ink-2">Nothing moved away is left to undo.</p>
         ) : (
           <ul data-testid="merged-pages" className="flex max-h-[60vh] flex-col gap-2 overflow-y-auto p-0.5">
+            {moved.map((m) => (
+              <li key={m.id} data-testid="moved-page" data-review-id={m.page.id} className="flex flex-col gap-1.5 rounded-lg px-3 py-2.5 hairline">
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <div className="mt-0.5 h-9 w-14 shrink-0 overflow-hidden rounded bg-hover">
+                    {m.page.thumbnail_url && (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={m.page.thumbnail_url} alt="" className="h-full w-full object-cover object-top opacity-80" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13px] font-medium text-ink">{m.page.title}</div>
+                    <div className="truncate text-[11.5px] text-ink-3">{m.page.address}</div>
+                  </div>
+                </div>
+                <p className="text-[12.5px] leading-snug text-ink-2">
+                  Moved {timeAgo(m.at)}
+                  {m.by ? ` by ${m.by}` : ""} to{" "}
+                  {m.to.project_name ? (
+                    <Link href={`/p/${m.to.project_id}`} className="text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink">
+                      {m.to.project_name}
+                    </Link>
+                  ) : (
+                    "a project you don't have access to"
+                  )}
+                  , with everything on it.
+                </p>
+                {m.undo_note && <p className="text-[12px] text-ink-3">{m.undo_note}</p>}
+                {note?.id === m.id && (
+                  <p role="status" className={cn("text-[12.5px]", note.error ? "text-red-ink" : "text-ink-2")}>
+                    {note.text}
+                  </p>
+                )}
+                {m.can_undo && (
+                  <div className="flex justify-end">
+                    <Button size="sm" disabled={busy === m.id} onClick={() => void moveBack(m)}>
+                      <Undo2 size={13} /> {busy === m.id ? "Moving back…" : "Undo move"}
+                    </Button>
+                  </div>
+                )}
+              </li>
+            ))}
             {pages.map((p) => {
               const moved = p.merge ? movesList({ ...p.merge.moved, replies: 0 }) : "";
               const left = movesList({ comments: p.left.comments, replies: 0, drawings: 0, copy: p.left.copy, states: 0 });

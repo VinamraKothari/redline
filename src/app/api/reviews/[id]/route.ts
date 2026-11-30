@@ -110,7 +110,7 @@ async function claimIn(projectId: string, review: Review): Promise<string | null
 
 /**
  * Delete: project admins, or whoever created the review. A merged page
- * ("Delete permanently" in Merged pages) goes the same way, with what stayed
+ * ("Delete permanently" in Moved away) goes the same way, with what stayed
  * on it — what was merged into the other page stays there — and is logged.
  *
  * A page's saved states (tabs) are never deleted with it unless asked:

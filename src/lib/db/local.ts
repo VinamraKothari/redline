@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { MergeConflict, type DbAdapter } from "./adapter";
-import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, MergeMoved, OpenThreadCount, PageEvent, PageKeyRow, PageMerge, Profile, Project, ProjectInvite, ProjectMember, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
+import type { AdminUserRow, AuditEntry, Comment, CopyLog, Folder, GrantCode, MergeMoved, OpenThreadCount, PageEvent, PageKeyRow, PageMerge, Profile, Project, ProjectInvite, ProjectMember, Refiled, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
 import { isDevComment } from "@/lib/figma/dev";
 import { FolderWriteError, INSIDE_ITSELF, buildTree, moveRefusal, nextPosition, reparentPlan } from "@/lib/folders";
 import { laterReads, mergePlan, readsOf } from "@/lib/pages/merge-plan";
+import { newId, newKey, newSlug } from "@/lib/util";
 
 /**
  * Development fallback: a single JSON file under .data/.
@@ -53,7 +55,7 @@ function dropReview(s: Store, id: string) {
   for (const [k, row] of Object.entries(s.pageKeys)) if (row.review_id === id) delete s.pageKeys[k];
   for (const r of Object.values(s.reviews)) {
     if (r.parent_review_id === id) r.parent_review_id = null;
-    // a page merged into this one stays in "Merged pages", pointing nowhere (`on delete set null`)
+    // a page merged into this one stays in "Moved away", pointing nowhere (`on delete set null`)
     if (r.merged_into === id) r.merged_into = null;
   }
 }
@@ -124,6 +126,83 @@ function carryReads(s: Store, from: string, to: string, threads: ReadonlySet<str
   }
   return who;
 }
+/**
+ * A row's fingerprint, without where it is (migration 013's `redline_sig`):
+ * any later change to a copy — an edit, a resolve, a reaction, a moved pin or
+ * drawing — gives another one, so "Remove copies" can tell a copy nobody
+ * touched from one somebody worked on.
+ */
+function sig(row: object): string {
+  const { review_id: _where, ...rest } = row as Record<string, unknown>;
+  void _where;
+  const stable = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(stable) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, stable((v as Record<string, unknown>)[k])])) : v;
+  return createHash("md5").update(JSON.stringify(stable(rest))).digest("hex");
+}
+type CopiedRows = Pick<CopyLog, "comments" | "roots" | "shapes" | "text_edits" | "conflicts">;
+/**
+ * Copies of one page's markup on another (`redline_copy_rows`): threads with
+ * their replies (developer threads only with `includeDev`), drawings and copy
+ * edits, with new ids and everything else as it was. The target's own edit of
+ * a text block wins; the source's is listed as a conflict. Read marks are not
+ * copied. The source is only read.
+ */
+function copyRows(s: Store, from: string, to: string, includeDev: boolean): CopiedRows {
+  const on = <T extends { review_id: string }>(rows: Record<string, T>, id: string) => Object.values(rows).filter((x) => x.review_id === id);
+  const plan = mergePlan({ comments: on(s.comments, from), shapes: on(s.shapes, from), textEdits: on(s.textEdits, from) }, on(s.textEdits, to), includeDev);
+  const out: CopiedRows = { comments: [], roots: [], shapes: [], text_edits: [], conflicts: plan.conflicts.map((e) => e.id) };
+  const ids = new Map<string, string>();
+  // threads first, then their replies, so each reply finds its copied thread
+  const rows = plan.comments.map((id) => s.comments[id]).sort((a, b) => Number(a.parent_id !== null) - Number(b.parent_id !== null) || byCreated(a, b) || a.id.localeCompare(b.id));
+  for (const c of rows) {
+    const copy: Comment = { ...structuredClone(c), id: newId(), review_id: to, parent_id: c.parent_id ? (ids.get(c.parent_id) ?? null) : null };
+    ids.set(c.id, copy.id);
+    s.comments[copy.id] = copy;
+    out.comments.push({ id: copy.id, from: c.id, sig: sig(copy) });
+    if (!copy.parent_id) out.roots.push(copy.id);
+  }
+  for (const id of plan.shapes.map((x) => s.shapes[x]).sort((a, b) => a.z - b.z || a.id.localeCompare(b.id)).map((x) => x.id)) {
+    const copy: Shape = { ...structuredClone(s.shapes[id]), id: newId(), review_id: to };
+    s.shapes[copy.id] = copy;
+    out.shapes.push({ id: copy.id, from: id, sig: sig(copy) });
+  }
+  for (const id of plan.textEdits) {
+    const copy: TextEdit = { ...structuredClone(s.textEdits[id]), id: newId(), review_id: to };
+    s.textEdits[copy.id] = copy;
+    out.text_edits.push({ id: copy.id, from: id, sig: sig(copy) });
+  }
+  return out;
+}
+/**
+ * Undoes how a copy or move filed its page (`redline_unfile`): folders it
+ * made go, deepest first, when they are empty; a section page it moved into
+ * one of its folders goes back where it was while it still sits there and
+ * that folder holds nothing else (otherwise it stays with its section).
+ */
+function unfile(s: Store, projectId: string, folders: readonly string[], refiled: readonly Refiled[], actorId: string, mergeId: string, now: string) {
+  const made = new Set(folders);
+  const order = [...[...folders].reverse(), ...new Set(refiled.map((x) => x.to).filter((f) => !made.has(f)))];
+  const here = (id: string | null) => (id && s.folders[id]?.project_id === projectId ? id : null);
+  for (const fid of order) {
+    if (!s.folders[fid]) continue;
+    const back = refiled.filter((x) => x.to === fid && s.reviews[x.id]?.project_id === projectId && s.reviews[x.id].folder_id === fid && (s.reviews[x.id].auto_folder_id ?? null) === fid);
+    const ids = new Set(back.map((x) => x.id));
+    if (Object.values(s.reviews).some((r) => r.folder_id === fid && !ids.has(r.id)) || Object.values(s.folders).some((f) => f.parent_id === fid)) continue;
+    for (const x of back) {
+      const r = s.reviews[x.id];
+      r.folder_id = here(x.from);
+      r.auto_folder_id = here(x.auto_from);
+      r.auto_placed = x.auto_placed;
+      r.updated_at = now;
+      s.pageEvents.push({ id: s.pageEvents.length + 1, project_id: projectId, review_id: r.id, action: "page.file", actor_id: actorId, details: { from: fid, to: x.from, undo: mergeId }, at: now });
+    }
+    if (made.has(fid)) {
+      delete s.folders[fid];
+      forgetAutoFolders(s, new Set([fid]));
+    }
+  }
+}
+
 /** Stores a copy edit the way the unique (review_id, selector) constraint would: one row per block. */
 function putTextEdit(s: Store, e: TextEdit) {
   for (const x of Object.values(s.textEdits)) if (x.id !== e.id && x.review_id === e.review_id && x.selector === e.selector) delete s.textEdits[x.id];
@@ -518,7 +597,7 @@ const impl: DbAdapter = {
 
   /* Auto pages: this store always has everything migration 012 adds */
   async pagesSupport() {
-    return { auto: true, states: true, merge: true };
+    return { auto: true, states: true, merge: true, copy: true };
   },
   async listPageKeys(projectId) {
     return Object.values((await load()).pageKeys).filter((k) => k.project_id === projectId);
@@ -711,6 +790,230 @@ const impl: DbAdapter = {
     if (m.source_project !== m.target_project && s.projects[m.target_project]) s.pageEvents.push({ id: s.pageEvents.length + 1, project_id: m.target_project, review_id: m.target_id, action: "page.unmerge", actor_id: actorId, details: { merge: m.id, to: src.id, to_project: m.source_project, ...counts }, at: now });
     await persist();
     return m;
+  },
+  /** One step, like `redline_copy_markup`: the source is only read. */
+  async copyMarkup(req) {
+    const s = await load();
+    if (req.source === req.target) throw new MergeConflict("same");
+    const src = s.reviews[req.source];
+    const tgt = req.newPage ?? s.reviews[req.target];
+    if (!src || !tgt || !src.project_id || !tgt.project_id) throw new MergeConflict("missing");
+    if (src.archived_at || tgt.archived_at) throw new MergeConflict("archived");
+    if (src.kind === "state" || tgt.kind === "state") throw new MergeConflict("state");
+    const now = new Date().toISOString();
+    const keys: CopyLog["keys_added"] = [];
+    if (req.newPage) {
+      // the address is claimed first: someone put a page there a moment ago — nothing happens here (`busy`)
+      if (req.targetKey) {
+        if (s.pageKeys[`${tgt.project_id}/${req.targetKey}`]) throw new MergeConflict("busy");
+        s.pageKeys[`${tgt.project_id}/${req.targetKey}`] = { project_id: tgt.project_id, page_key: req.targetKey, review_id: tgt.id, kind: "primary", created_at: now };
+        keys.push({ project_id: tgt.project_id, page_key: req.targetKey });
+      }
+      s.reviews[tgt.id] = tgt;
+    }
+    const rows = copyRows(s, src.id, tgt.id, req.includeDev);
+    const states: CopyLog["states"] = [];
+    if (req.includeStates) {
+      for (const st of Object.values(s.reviews).filter((r) => r.parent_review_id === src.id && r.kind === "state" && !r.archived_at).sort(byCreated)) {
+        // the copy shows the same snapshot file: stored files are never deleted (not even with their page)
+        const copy: Review = { ...st, id: newSlug(), parent_review_id: tgt.id, project_id: tgt.project_id, folder_id: tgt.folder_id ?? null, thumbnail_url: null, thumbnail_at: null, auto_created: false, auto_folder_id: null, auto_placed: false, updated_at: now };
+        s.reviews[copy.id] = copy;
+        states.push({ id: copy.id, from: st.id });
+        const part = copyRows(s, st.id, copy.id, req.includeDev);
+        rows.comments.push(...part.comments);
+        rows.roots.push(...part.roots);
+        rows.shapes.push(...part.shapes);
+        rows.text_edits.push(...part.text_edits);
+      }
+    }
+    const at = `${tgt.project_id}/${req.sourceKey}`;
+    if (!req.newPage && req.sourceKey && req.sourceKey === req.targetKey && !s.pageKeys[at]) {
+      s.pageKeys[at] = { project_id: tgt.project_id, page_key: req.sourceKey, review_id: tgt.id, kind: "primary", created_at: now };
+      keys.push({ project_id: tgt.project_id, page_key: req.sourceKey });
+    }
+    tgt.updated_at = now;
+    if (s.projects[tgt.project_id]) s.projects[tgt.project_id].updated_at = now;
+    const copied: CopyLog = { ...rows, states, page_created: Boolean(req.newPage), folders_created: req.filing.folders, refiled: req.filing.refiled, keys_added: keys, include_dev: req.includeDev };
+    const merge: PageMerge = { id: req.id, source_id: src.id, target_id: tgt.id, source_project: src.project_id, target_project: tgt.project_id, actor_id: req.actorId, moved: {} as PageMerge["moved"], mode: "copy", copied, created_at: now, undone_at: null, undone_by: null, undone: null };
+    s.merges[merge.id] = merge;
+    s.pageEvents.push({ id: s.pageEvents.length + 1, project_id: tgt.project_id, review_id: tgt.id, action: "page.copy", actor_id: req.actorId, details: { merge: merge.id, from: src.id, from_project: src.project_id, comments: rows.comments.length, shapes: rows.shapes.length, text_edits: rows.text_edits.length, states: states.length, page_created: Boolean(req.newPage) }, at: now });
+    await persist();
+    return merge;
+  },
+  /**
+   * "Remove copies" (`redline_uncopy_markup`): the one place markup is deleted
+   * without a person deleting it, and it is only ever the logged copies, only
+   * while nobody has touched any of them.
+   */
+  async uncopyMarkup(mergeId, actorId) {
+    const s = await load();
+    const m = s.merges[mergeId];
+    if (!m || m.mode !== "copy" || !m.copied) throw new MergeConflict("missing");
+    if (m.undone_at) throw new MergeConflict("undone");
+    const tgt = s.reviews[m.target_id] ?? null;
+    if (tgt?.archived_at) throw new MergeConflict("target-archived");
+    const c = m.copied;
+    const ids = new Set(c.comments.map((x) => x.id));
+    const shapeIds = new Set(c.shapes.map((x) => x.id));
+    const editIds = new Set(c.text_edits.map((x) => x.id));
+    const stateIds = new Set(c.states.map((x) => x.id));
+    const roots = new Set(c.roots);
+    const changed = <T extends object>(log: { id: string; sig: string }[], rows: Record<string, T>) => log.filter((x) => rows[x.id] && sig(rows[x.id]) !== x.sig).length;
+    const replied = new Set(Object.values(s.comments).filter((x) => x.parent_id && roots.has(x.parent_id) && !ids.has(x.id)).map((x) => x.parent_id)).size;
+    const added =
+      Object.values(s.comments).filter((x) => stateIds.has(x.review_id) && !ids.has(x.id)).length +
+      Object.values(s.shapes).filter((x) => stateIds.has(x.review_id) && !shapeIds.has(x.id)).length +
+      Object.values(s.textEdits).filter((x) => stateIds.has(x.review_id) && !editIds.has(x.id)).length +
+      Object.values(s.reviews).filter((x) => x.parent_review_id && stateIds.has(x.parent_review_id)).length;
+    const counts = { replied, comments: changed(c.comments, s.comments), drawings: changed(c.shapes, s.shapes), copy: changed(c.text_edits, s.textEdits), states: added };
+    if (Object.values(counts).some((n) => n > 0)) throw new MergeConflict("changed", Object.entries(counts).map(([k, n]) => `${k}=${n}`).join(","));
+    // only copies from here on: the logged ids this copy made, unchanged since
+    for (const id of ids) delete s.comments[id];
+    for (const id of shapeIds) delete s.shapes[id];
+    for (const id of editIds) delete s.textEdits[id];
+    const on = (id: string) => Object.values(s.comments).some((x) => x.review_id === id) || Object.values(s.shapes).some((x) => x.review_id === id) || Object.values(s.textEdits).some((x) => x.review_id === id);
+    for (const id of stateIds) if (s.reviews[id]?.kind === "state" && !on(id)) dropReview(s, id);
+    for (const k of c.keys_added) {
+      const at = `${k.project_id}/${k.page_key}`;
+      if (s.pageKeys[at]?.review_id === m.target_id) delete s.pageKeys[at];
+    }
+    let pageRemoved = false;
+    if (c.page_created && tgt && !on(tgt.id) && !Object.values(s.reviews).some((r) => r.parent_review_id === tgt.id || r.merged_into === tgt.id) && !Object.values(s.merges).some((x) => x.target_id === tgt.id && x.id !== m.id && !x.undone_at)) {
+      dropReview(s, tgt.id);
+      pageRemoved = true;
+    }
+    const now = new Date().toISOString();
+    unfile(s, m.target_project, c.folders_created, c.refiled ?? [], actorId, m.id, now);
+    if (tgt && !pageRemoved) tgt.updated_at = now;
+    if (s.projects[m.target_project]) s.projects[m.target_project].updated_at = now;
+    m.undone_at = now;
+    m.undone_by = actorId;
+    m.undone = { comments: [...ids], shapes: [...shapeIds], text_edits: [...editIds], states: [...stateIds], page_removed: pageRemoved };
+    if (s.projects[m.target_project]) s.pageEvents.push({ id: s.pageEvents.length + 1, project_id: m.target_project, review_id: m.target_id, action: "page.uncopy", actor_id: actorId, details: { merge: m.id, from: m.source_id, comments: ids.size, page_removed: pageRemoved }, at: now });
+    await persist();
+    return m;
+  },
+  /** One step, like `redline_relocate_page`: the page's own row moves, so everything on it goes along. */
+  async relocatePage(req) {
+    const s = await load();
+    const r = s.reviews[req.page];
+    if (!r || !r.project_id) throw new MergeConflict("missing");
+    if (r.archived_at) throw new MergeConflict("archived");
+    if (r.kind === "state") throw new MergeConflict("state");
+    if (r.project_id === req.toProject) throw new MergeConflict("same");
+    if (req.folderId && s.folders[req.folderId]?.project_id !== req.toProject) throw new MergeConflict("missing");
+    // a page there claimed the address a moment ago: one page per address, so nothing happens here
+    if (req.pageKey && s.pageKeys[`${req.toProject}/${req.pageKey}`]) throw new MergeConflict("busy");
+    const now = new Date().toISOString();
+    const from = r.project_id;
+    const tabs = Object.values(s.reviews).filter((t) => t.parent_review_id === r.id && t.kind === "state");
+    const dropped: PageMerge["moved"]["keys_dropped"] = [];
+    for (const [k, row] of Object.entries(s.pageKeys)) {
+      if (row.review_id !== r.id) continue;
+      dropped.push({ project_id: row.project_id, page_key: row.page_key, kind: row.kind });
+      delete s.pageKeys[k];
+    }
+    const relocate = { folder_id: r.folder_id ?? null, auto_folder_id: r.auto_folder_id ?? null, auto_placed: Boolean(r.auto_placed) };
+    r.project_id = req.toProject;
+    r.folder_id = req.folderId;
+    r.auto_folder_id = req.auto ? req.folderId : null;
+    r.auto_placed = req.auto;
+    r.updated_at = now;
+    const tabLog = tabs.map((t) => ({ id: t.id, folder_id: t.folder_id ?? null }));
+    for (const t of tabs) {
+      t.project_id = req.toProject;
+      t.folder_id = req.folderId;
+    }
+    const added: PageMerge["moved"]["keys_added"] = [];
+    if (req.pageKey) {
+      s.pageKeys[`${req.toProject}/${req.pageKey}`] = { project_id: req.toProject, page_key: req.pageKey, review_id: r.id, kind: "primary", created_at: now };
+      added.push({ project_id: req.toProject, page_key: req.pageKey });
+    }
+    for (const pid of [from, req.toProject]) if (s.projects[pid]) s.projects[pid].updated_at = now;
+    const moved = { relocate, tabs: tabLog, keys_dropped: dropped, keys_added: added, folders_created: req.filing.folders, refiled: req.filing.refiled } as PageMerge["moved"];
+    const merge: PageMerge = { id: req.id, source_id: r.id, target_id: r.id, source_project: from, target_project: req.toProject, actor_id: req.actorId, moved, mode: "move", copied: null, created_at: now, undone_at: null, undone_by: null, undone: null };
+    s.merges[merge.id] = merge;
+    s.pageEvents.push({ id: s.pageEvents.length + 1, project_id: from, review_id: r.id, action: "page.move", actor_id: req.actorId, details: { merge: merge.id, to_project: req.toProject, tabs: tabs.length }, at: now });
+    s.pageEvents.push({ id: s.pageEvents.length + 1, project_id: req.toProject, review_id: r.id, action: "page.move", actor_id: req.actorId, details: { merge: merge.id, from_project: from, tabs: tabs.length }, at: now });
+    await persist();
+    return merge;
+  },
+  async unrelocatePage(mergeId, actorId) {
+    const s = await load();
+    const m = s.merges[mergeId];
+    if (!m || m.mode === "copy" || m.source_id !== m.target_id || !m.moved.relocate) throw new MergeConflict("missing");
+    if (m.undone_at) throw new MergeConflict("undone");
+    const r = s.reviews[m.source_id];
+    if (!r || !s.projects[m.source_project]) throw new MergeConflict("missing");
+    if (r.archived_at) throw new MergeConflict("target-archived");
+    if (r.project_id !== m.target_project) throw new MergeConflict("moved-on");
+    const now = new Date().toISOString();
+    // what people added to it in the other project since the move stays there, on a new page at the address
+    const since = m.created_at;
+    const threads = new Set(Object.values(s.comments).filter((c) => c.review_id === r.id && !c.parent_id && c.created_at > since).map((c) => c.id));
+    const later = {
+      comments: Object.values(s.comments).filter((c) => c.review_id === r.id && threads.has(c.parent_id ?? c.id)).map((c) => c.id),
+      shapes: Object.values(s.shapes).filter((x) => x.review_id === r.id && x.created_at > since).map((x) => x.id),
+      text_edits: Object.values(s.textEdits).filter((x) => x.review_id === r.id && x.created_at > since).map((x) => x.id),
+      states: Object.values(s.reviews).filter((x) => x.parent_review_id === r.id && x.kind === "state" && x.created_at > since).map((x) => x.id),
+    };
+    let stayed: NonNullable<PageMerge["undone"]>["stayed"] = null;
+    if (later.comments.length + later.shapes.length + later.text_edits.length + later.states.length) {
+      const actor = s.profiles[actorId];
+      const page: Review = {
+        id: newSlug(), project_id: r.project_id, folder_id: r.folder_id ?? null, url: r.url, title: r.title, mode: r.mode, snapshot_path: r.snapshot_path,
+        default_viewport: r.default_viewport, created_by: actor?.name ?? "Anonymous", created_by_id: actorId, owner_key: newKey(), thumbnail_url: null, thumbnail_at: null,
+        created_at: now, updated_at: now, kind: "page", parent_review_id: null, auto_created: false, auto_folder_id: r.auto_folder_id ?? null, auto_placed: Boolean(r.auto_placed), archived_at: null, merged_into: null,
+      };
+      s.reviews[page.id] = page;
+      for (const id of later.comments) s.comments[id].review_id = page.id;
+      for (const id of later.shapes) s.shapes[id].review_id = page.id;
+      for (const id of later.text_edits) s.textEdits[id].review_id = page.id;
+      for (const id of later.states) s.reviews[id].parent_review_id = page.id;
+      carryReads(s, r.id, page.id, threads, true);
+      for (const row of Object.values(s.pageKeys)) if (row.review_id === r.id && row.project_id === m.target_project) row.review_id = page.id;
+      stayed = { page: page.id, ...later };
+    }
+    for (const [k, row] of Object.entries(s.pageKeys)) if (row.review_id === r.id && row.project_id === m.target_project) delete s.pageKeys[k];
+    const rel = m.moved.relocate;
+    const here = (id: string | null) => (id && s.folders[id]?.project_id === m.source_project ? id : null);
+    const back = here(rel.folder_id);
+    r.project_id = m.source_project;
+    r.folder_id = back;
+    r.auto_folder_id = here(rel.auto_folder_id);
+    r.auto_placed = rel.auto_placed && back === rel.folder_id;
+    r.updated_at = now;
+    const tabs: string[] = [];
+    for (const t of m.moved.tabs ?? []) {
+      const tab = s.reviews[t.id];
+      if (!tab || tab.parent_review_id !== r.id || tab.kind !== "state") continue;
+      tab.project_id = m.source_project;
+      tab.folder_id = here(t.folder_id);
+      tabs.push(tab.id);
+    }
+    for (const k of m.moved.keys_dropped ?? []) {
+      const at = `${k.project_id}/${k.page_key}`;
+      if (!s.pageKeys[at] && s.projects[k.project_id]) s.pageKeys[at] = { project_id: k.project_id, page_key: k.page_key, review_id: r.id, kind: k.kind, created_at: now };
+    }
+    unfile(s, m.target_project, m.moved.folders_created ?? [], m.moved.refiled ?? [], actorId, m.id, now);
+    for (const pid of [m.source_project, m.target_project]) if (s.projects[pid]) s.projects[pid].updated_at = now;
+    m.undone_at = now;
+    m.undone_by = actorId;
+    m.undone = { comments: [], shapes: [], text_edits: [], states: tabs, folder_id: back, stayed };
+    s.pageEvents.push({ id: s.pageEvents.length + 1, project_id: m.source_project, review_id: r.id, action: "page.unmove", actor_id: actorId, details: { merge: m.id, from_project: m.target_project }, at: now });
+    if (s.projects[m.target_project]) s.pageEvents.push({ id: s.pageEvents.length + 1, project_id: m.target_project, review_id: r.id, action: "page.unmove", actor_id: actorId, details: { merge: m.id, to_project: m.source_project, stayed_on: stayed?.page ?? null }, at: now });
+    await persist();
+    return m;
+  },
+  async listMergesInto(projectId) {
+    return Object.values((await load()).merges)
+      .filter((m) => m.target_project === projectId && !m.undone_at)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  },
+  async listMovesOf(reviewId) {
+    return Object.values((await load()).merges)
+      .filter((m) => m.source_id === reviewId && m.target_id === reviewId && m.mode !== "copy" && !m.undone_at)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
   },
   async getMerge(id) {
     return (await load()).merges[id] ?? null;

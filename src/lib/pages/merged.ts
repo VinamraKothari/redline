@@ -35,6 +35,7 @@ export async function mergedDestination(d: DbAdapter, review: Pick<Review, "arch
   return { to: "page", id: target.id, title: target.title };
 }
 
-/** The project page's one-time notes for a link to a merged page that can't be followed (`/p/<id>?merged=…`). */
+/** The project page's one-time notes for a link to a merged or moved page that can't be followed (`/p/<id>?merged=…`). */
 export const MERGED_ELSEWHERE = "This page was merged into a page in another project you don't have access to.";
-export const MERGED_GONE = "This page was merged into a page that was deleted since — it's listed under Merged pages at the bottom.";
+export const MERGED_GONE = "This page was merged into a page that was deleted since — it's listed under Moved away at the bottom.";
+export const MOVED_ELSEWHERE = "This page was moved to another project.";

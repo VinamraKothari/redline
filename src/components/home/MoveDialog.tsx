@@ -3,12 +3,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronRight, Folder as FolderIcon, Home } from "lucide-react";
 import { Button, Dialog, DialogContent } from "@/components/ui/primitives";
-import { api, type ProjectSummary } from "@/lib/api";
+import { api, transferApi, type ProjectSummary } from "@/lib/api";
+import type { TransferResult } from "@/lib/pages/transfer";
 import { folderPath, subtreeIds, type Contents, type FolderTree } from "@/lib/folders";
 import type { PublicReview } from "@/lib/review";
 import type { Folder } from "@/lib/types";
 import { cn } from "@/lib/util";
 import { forEachPage, itemsLabel, pagesLabel } from "./selection";
+import { transferSentence } from "./TransferDialog";
 
 /** Up to this many folders the tree opens fully; a bigger one opens only down to where the items are now. */
 const OPEN_ALL_UP_TO = 40;
@@ -212,8 +214,34 @@ export function MoveToFolderDialog({
   );
 }
 
-/** Pick another project (one the caller may edit) for one page or a selection; comments and drawings go along. */
-export function MoveToProjectDialog({ reviews, onClose, onMoved, onError }: { reviews: PublicReview[]; onClose: () => void; onMoved: () => void; onError: (m: string) => void }) {
+/** What a move between projects did, for the notice after it (Undo, Open). */
+export interface MovedToProject {
+  text: string;
+  merges: string[];
+  open: { id: string; title: string } | null;
+}
+
+/**
+ * Pick another project (one the caller may edit) for one page or a
+ * selection; comments and drawings go along. `undoable` (migration 013):
+ * each page goes by its address, as "Copy or move to…" moves it — onto the
+ * page with the same address there, or itself, filed by its address — and
+ * the notice after it undoes the lot. Before 013 the page row just changes
+ * project, as it always did.
+ */
+export function MoveToProjectDialog({
+  reviews,
+  undoable,
+  onClose,
+  onMoved,
+  onError,
+}: {
+  reviews: PublicReview[];
+  undoable: boolean;
+  onClose: () => void;
+  onMoved: (done?: MovedToProject) => void;
+  onError: (m: string) => void;
+}) {
   const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
   const [choice, setChoice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -229,9 +257,13 @@ export function MoveToProjectDialog({ reviews, onClose, onMoved, onError }: { re
   async function move() {
     if (!choice) return;
     setBusy(true);
+    const done: (TransferResult & { from: string })[] = [];
     const failed = await forEachPage(
       reviews.map((r) => r.id),
-      (id) => api.patchReview(id, { project_id: choice }),
+      async (id) => {
+        if (!undoable) return api.patchReview(id, { project_id: choice });
+        done.push({ ...(await transferApi.run(id, { project: choice }, "move", { includeDev: false, confirm: false })), from: reviews.find((r) => r.id === id)?.title ?? "" });
+      },
       "move",
     );
     if (failed) onError(failed);
@@ -241,7 +273,12 @@ export function MoveToProjectDialog({ reviews, onClose, onMoved, onError }: { re
       return;
     }
     onClose();
-    onMoved();
+    const name = projects?.find((p) => p.id === choice)?.name ?? "the other project";
+    onMoved(
+      done.length
+        ? { text: done.length === 1 ? transferSentence(done[0], done[0].from) : `Moved ${done.length} pages to ${name}.`, merges: done.map((r) => r.merge.id), open: done.length === 1 ? { id: done[0].page.id, title: done[0].page.title } : null }
+        : undefined,
+    );
   }
 
   const one = reviews.length === 1;
@@ -249,7 +286,13 @@ export function MoveToProjectDialog({ reviews, onClose, onMoved, onError }: { re
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent
         title={moveTitle(reviews, [])}
-        description={one ? "The page, its comments and drawings move together. Members of the other project will see it there." : "The pages, their comments and drawings move together. Members of the other project will see them there."}
+        description={
+          undoable
+            ? `${one ? "The page goes" : "Each page goes"} to the page with the same address there, or is filed by its address — with all comments and drawings. You can undo it afterwards.`
+            : one
+              ? "The page, its comments and drawings move together. Members of the other project will see it there."
+              : "The pages, their comments and drawings move together. Members of the other project will see them there."
+        }
         width={420}
       >
         {projects === null ? (

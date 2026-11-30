@@ -53,6 +53,7 @@ import { isDevComment } from "@/lib/figma/dev";
 import { categoryOf } from "@/lib/figma/categories";
 import { devCommentShown } from "@/lib/settings";
 import { openSettings } from "@/components/settings/SettingsDialog";
+import { ArrivalsLine } from "@/components/workspace/ArrivalsLine";
 
 function VpIcon({ w }: { w: number }) {
   const I = w >= 1200 ? Monitor : w >= 700 ? Tablet : Smartphone;
@@ -440,6 +441,7 @@ export function CommentsPanel() {
           )}
         </div>
       )}
+      <ArrivalsLine />
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-2">
         {threads.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">

@@ -1,11 +1,13 @@
 import type { DeepDeleteScope, FolderTree } from "@/lib/folders";
-import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, OpenThreadCount, PageEvent, PageKeyRow, PageMerge, Profile, Project, ProjectInvite, ProjectMember, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
+import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, OpenThreadCount, PageEvent, PageKeyRow, PageMerge, Profile, Project, ProjectInvite, ProjectMember, Refiled, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
 
 /** What migration 012 made possible, per part: Auto pages (keys, auto folders, the switch), saved states as tabs, and merging pages. */
 export interface PagesSupport {
   auto: boolean;
   states: boolean;
   merge: boolean;
+  /** migration 013: copying markup, and moving a page to another project with undo */
+  copy: boolean;
 }
 
 /**
@@ -27,9 +29,49 @@ export interface MergeRequest {
 
 /** What the storage found changed under a merge or an undo; the route answers 409 with the message lib/pages/merge.ts has for it. */
 export class MergeConflict extends Error {
-  constructor(public reason: "missing" | "archived" | "state" | "same" | "undone" | "not-archived" | "target-archived" | "not-set-up" | "busy") {
-    super(`merge refused: ${reason}`);
+  constructor(
+    public reason: "missing" | "archived" | "state" | "same" | "undone" | "not-archived" | "target-archived" | "not-set-up" | "busy" | "changed" | "moved-on",
+    /** with "changed": what changed since a copy, e.g. `replied=3,comments=0,drawings=1,copy=0,states=0` */
+    public detail?: string,
+  ) {
+    super(`merge refused: ${reason}${detail ? ` (${detail})` : ""}`);
   }
+}
+
+/** Copies of one page's markup onto another (migration 013's `redline_copy_markup`); the source is only read. */
+export interface CopyRequest {
+  id: string;
+  source: string;
+  target: string;
+  /** the page to create first (the project had none at the address), with `id` = target */
+  newPage: Review | null;
+  actorId: string;
+  includeDev: boolean;
+  /** copy the source's saved states as tabs of the target */
+  includeStates: boolean;
+  sourceKey: string | null;
+  targetKey: string | null;
+  /** how the new page was filed: folders made for it, section pages moved into them (undone with the copies) */
+  filing: Filing;
+}
+
+/** What filing a page by its address did in the project (lib/pages/ensure.ts#fileAutoPage), so undo can take it back. */
+export interface Filing {
+  folders: string[];
+  refiled: Refiled[];
+}
+
+/** A page moving to another project (`redline_relocate_page`), filed in `folderId`. */
+export interface RelocateRequest {
+  id: string;
+  page: string;
+  toProject: string;
+  folderId: string | null;
+  /** filed by its address, as Auto pages would (sets auto_folder_id / auto_placed) */
+  auto: boolean;
+  actorId: string;
+  pageKey: string | null;
+  filing: Filing;
 }
 
 /**
@@ -189,7 +231,23 @@ export interface DbAdapter {
   getMerge(id: string): Promise<PageMerge | null>;
   /** the merges whose source is in the project and that weren't undone, newest first */
   listMerges(projectId: string): Promise<PageMerge[]>;
-  /** how many of the project's pages are merged pages (archived), for the "Merged pages (n)" link */
+  /*
+   * Copy or move (migration 013). `copyMarkup` puts copies of the source's
+   * markup on the target (creating it from `newPage` first) and never writes
+   * to the source; `uncopyMarkup` deletes exactly those copies while they are
+   * unchanged (MergeConflict "changed" otherwise). `relocatePage` moves a page
+   * (its row, tabs and address) to another project; `unrelocatePage` puts it
+   * back. Each is one transaction and logged in page_merges / page_events.
+   */
+  copyMarkup(req: CopyRequest): Promise<PageMerge>;
+  uncopyMarkup(mergeId: string, actorId: string): Promise<PageMerge>;
+  relocatePage(req: RelocateRequest): Promise<PageMerge>;
+  unrelocatePage(mergeId: string, actorId: string): Promise<PageMerge>;
+  /** what came into the project and wasn't undone (copies, merges and moves whose target is in it), newest first */
+  listMergesInto(projectId: string): Promise<PageMerge[]>;
+  /** the moves of this page to other projects that weren't undone, newest first */
+  listMovesOf(reviewId: string): Promise<PageMerge[]>;
+  /** how many of the project's pages are merged pages (archived), for the "Moved away (n)" link */
   countMergedPages(projectId: string): Promise<number>;
   /** oldest first; only those of `reviewIds` when given */
   listPageEvents(projectId: string, reviewIds?: string[]): Promise<PageEvent[]>;

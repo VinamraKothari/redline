@@ -10,7 +10,7 @@ import { mergePlan } from "./merge-plan";
 /**
  * Merging pages (owner's decisions D1, D5, D8; docs/auto-pages.md "Merge"):
  * everything on one page (the source) moves onto another (the target), and
- * the source is tucked away under "Merged pages" — archived, never deleted
+ * the source is tucked away under "Moved away" — archived, never deleted
  * on its own, and brought back with "Undo merge". The rows move in one
  * transaction in the storage (`mergePages`, migration 012's
  * `redline_merge_pages`); this module decides who may merge what, and says
@@ -28,28 +28,58 @@ function addressOf(r: Pick<Review, "url">): string {
   return id ? id.host + (id.path === "/" ? "" : id.path) + (id.route ? `#${id.route}` : "") : hostOf(r.url);
 }
 
-/** Can `source` be merged into `target` at all, and is it the same address? Only about the two pages, not about who asks. */
-export function mergeFit(source: Review, target: Review): { refusal: string | null; sameAddress: boolean; warning: string | null } {
+/** The part of an address that differs within one website: `/diamonds`, `/app#/orders`. */
+function pathOf(r: Pick<Review, "url">): string {
+  const id = pageIdentity(r.url);
+  return id ? id.path + (id.route ? `#${id.route}` : "") : r.url;
+}
+
+/**
+ * Can `source`'s markup go onto `target` at all (a merge or a copy), and is
+ * it the same address? Only about the two pages, not about who asks. Another
+ * website never (D1); another address of the same website after a warning
+ * (D8) — a page someone picked on purpose, in any project. Picking a project
+ * instead goes by address (lib/pages/transfer.ts).
+ */
+export function mergeFit(source: Review, target: Review, what: "merge" | "transfer" = "merge"): { refusal: string | null; sameAddress: boolean; warning: string | null } {
   const no = (refusal: string) => ({ refusal, sameAddress: false, warning: null });
-  if (source.id === target.id) return no("A page can't be merged into itself.");
+  // the refusals name what is being done: merging pages, or copying or moving a page's markup
+  const verb = what === "merge" ? "merged" : "copied or moved";
+  if (source.id === target.id) return no(what === "merge" ? "A page can't be merged into itself." : "A page's markup can't be copied or moved onto the page itself.");
   if (source.archived_at) return no(`“${source.title}” was already merged into another page.`);
   if (target.archived_at) return no(`“${target.title}” was merged into another page — pick that page instead.`);
   if (source.kind === "state") return no(`“${source.title}” is a saved state (a tab of a page) — make it a separate page first.`);
   if (target.kind === "state") return no(`“${target.title}” is a saved state (a tab of a page) — pick its page instead.`);
-  if (isUpload(source) !== isUpload(target)) return no("An uploaded file can only be merged with another uploaded file.");
+  if (isUpload(source) !== isUpload(target)) return no(what === "merge" ? "An uploaded file can only be merged with another uploaded file." : "An uploaded file's markup can only be copied or moved onto another uploaded file.");
   if (isUpload(source)) return { refusal: null, sameAddress: false, warning: `“${source.title}” and “${target.title}” are different uploaded files — some pins may not line up on “${target.title}”.` };
   const a = pageIdentity(source.url);
   const b = pageIdentity(target.url);
-  if (!a || !b) return no("Only pages of a website can be merged.");
+  if (!a || !b) return no(`Only pages of a website can be ${verb}.`);
   // D1: a different host is a different website — staging and live never mix
-  if (a.host !== b.host) return no(`These pages are on different websites (${a.host} and ${b.host}), so they can't be merged — each website keeps its own comments.`);
+  if (a.host !== b.host)
+    return no(what === "merge" ? `These pages are on different websites (${a.host} and ${b.host}), so they can't be merged — each website keeps its own comments.` : `These pages are on different websites (${a.host} and ${b.host}), so markup can't be copied or moved between them — each website keeps its own comments.`);
   if (a.key === b.key) return { refusal: null, sameAddress: true, warning: null };
-  // D8: the same website at another address is allowed, after this warning
-  return { refusal: null, sameAddress: false, warning: `“${source.title}” and “${target.title}” have different addresses (${addressOf(source)} and ${addressOf(target)}) — some pins may not line up on “${target.title}”.` };
+  // D8 and the owner's correction: another address of the same website — in this project or another — only
+  // when that page was picked on purpose, after this warning
+  return { refusal: null, sameAddress: false, warning: `Comments made on ${pathOf(source)} will show on “${target.title}” (${pathOf(target)}) — pins may land on the wrong elements.` };
+}
+
+/** "Remove copies" refused (`replied=3,comments=0,…`): what people did to the copies since, in words. */
+function changedMessage(detail: string | undefined): string {
+  const n = Object.fromEntries((detail ?? "").split(",").map((kv) => kv.split("=")).map(([k, v]) => [k, Number(v) || 0]));
+  const parts = [
+    n.replied ? `${n.replied === 1 ? "1 copied thread was" : `${n.replied} copied threads were`} replied to` : "",
+    n.comments ? `${n.comments === 1 ? "1 copied comment was" : `${n.comments} copied comments were`} edited, resolved or reacted to` : "",
+    n.drawings ? `${n.drawings === 1 ? "1 copied drawing was" : `${n.drawings} copied drawings were`} changed` : "",
+    n.copy ? `${n.copy === 1 ? "1 copied copy change was" : `${n.copy} copied copy changes were`} changed` : "",
+    n.states ? "something was added to a copied saved state" : "",
+  ].filter(Boolean);
+  const what = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : (parts[0] ?? "the copies were changed");
+  return `${what.charAt(0).toUpperCase()}${what.slice(1)} since — remove them by hand if you're sure.`;
 }
 
 /** What the storage found changed in between, said to the person. */
-function conflictMessage(reason: MergeConflict["reason"]): string {
+export function conflictMessage(reason: MergeConflict["reason"], detail?: string): string {
   switch (reason) {
     case "not-set-up":
       return MERGE_NOT_SET_UP;
@@ -69,14 +99,18 @@ function conflictMessage(reason: MergeConflict["reason"]): string {
       return "The page it was merged into was merged into another page since — undo that merge first.";
     case "busy":
       return "Someone was changing one of these pages at the same moment — try again.";
+    case "changed":
+      return changedMessage(detail);
+    case "moved-on":
+      return "The page was moved on to another project since — move it back from there.";
   }
 }
 
-async function guard<T>(run: () => Promise<T>): Promise<T> {
+export async function guard<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
   } catch (e) {
-    if (e instanceof MergeConflict) throw new HttpError(409, conflictMessage(e.reason));
+    if (e instanceof MergeConflict) throw new HttpError(409, conflictMessage(e.reason, e.detail));
     throw e;
   }
 }
@@ -159,7 +193,7 @@ export async function mergeInto(d: DbAdapter, user: SessionUser, source: Review,
  * "Undo merge": edit access to the merged page's project and — while the
  * page it went to still exists — to that page's project, since its comments
  * leave there. The page coming back needs room in its project's plan, like
- * any page (402 with the upgrade dialog otherwise; it waits in Merged pages).
+ * any page (402 with the upgrade dialog otherwise; it waits in Moved away).
  */
 export async function undoMerge(d: DbAdapter, user: SessionUser, mergeId: string): Promise<PageMerge> {
   const m = await d.getMerge(mergeId);
@@ -178,7 +212,7 @@ export async function undoMerge(d: DbAdapter, user: SessionUser, mergeId: string
   return guard(() => d.unmergePages(m.id, user.id));
 }
 
-/** One row of "Merged pages". */
+/** One row of "Moved away". */
 export interface MergedPage {
   id: string;
   title: string;
@@ -199,7 +233,7 @@ export interface MergedPage {
   can_delete: boolean;
 }
 
-/** "Merged pages (n)" of a project, newest first. */
+/** "Moved away (n)" of a project, newest first. */
 export async function mergedPages(d: DbAdapter, user: SessionUser, projectId: string, role: Role): Promise<MergedPage[]> {
   if (!(await d.pagesSupport()).merge) return [];
   const [all, merges] = await Promise.all([d.listReviews(projectId, { archived: true }), d.listMerges(projectId)]);
@@ -207,7 +241,8 @@ export async function mergedPages(d: DbAdapter, user: SessionUser, projectId: st
   const actors = new Map((await d.getProfilesByIds([...new Set(merges.map((m) => m.actor_id).filter((x): x is string => Boolean(x)))])).map((p) => [p.id, p.name]));
   return Promise.all(
     archived.map(async (r): Promise<MergedPage> => {
-      const m = merges.find((x) => x.source_id === r.id) ?? null;
+      // the merge that archived it (not a copy made of it earlier, nor a move of it to another project)
+      const m = merges.find((x) => x.source_id === r.id && x.mode !== "copy" && x.source_id !== x.target_id) ?? null;
       const [comments, edits, target] = await Promise.all([d.listComments(r.id), d.listTextEdits(r.id), r.merged_into ? d.getReview(r.merged_into) : Promise.resolve(null)]);
       const targetRole = target ? await roleIn(d, target.project_id, user.id) : null;
       const project = target && targetRole ? await d.getProject(target.project_id!) : null;

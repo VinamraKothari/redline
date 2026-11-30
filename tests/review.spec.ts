@@ -97,9 +97,11 @@ test("projects: invite by e-mail with a role, viewers can't edit, non-members ca
   const otherName = `Other project ${Date.now().toString(36)}`;
   const other = await createProject(page, otherName);
   await page.getByRole("button", { name: "Options for Homepage v2" }).click();
-  await page.getByRole("menuitem", { name: /Move to project/ }).click();
+  await page.getByRole("menuitem", { name: "Copy or move to…" }).click();
   await page.getByRole("dialog").getByRole("radio", { name: otherName }).click();
-  await page.getByRole("button", { name: "Move" }).click();
+  await page.getByRole("button", { name: "Next" }).click();
+  await page.getByRole("dialog").getByRole("radio", { name: "Move" }).click();
+  await page.getByRole("button", { name: `Move the page to ${otherName}` }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByRole("link", { name: /Homepage v2/ })).toHaveCount(0);
   const moved = await (await page.request.get(`/api/projects/${other.id}`)).json();

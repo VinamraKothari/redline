@@ -156,7 +156,7 @@ test("ensure: an address gets one page, named after the site, filed in Shop › 
   // the index the workspace resolves against
   const index = await (await page.request.get(`/api/projects/${p.id}/pages`)).json();
   expect(index.auto_pages).toBe(true);
-  expect(index.features).toEqual({ auto: true, states: true, merge: true });
+  expect(index.features).toEqual({ auto: true, states: true, merge: true, copy: true });
   const row = index.pages.find((r: { id: string }) => r.id === gold.review.id);
   expect(row).toMatchObject({ key: new URL(SITE).host + "/shop/rings/gold-ring", matchable: true, folder_path: ["Shop", "Rings"], mode: "live", kind: "page", auto_created: true });
   expect(index.keys[new URL(SITE).host + "/shop/rings/gold-ring"]).toBe(gold.review.id);

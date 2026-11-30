@@ -45,7 +45,8 @@ the same mega menu:
   GET  /               the home page (instead of http.server's listing of
                        this directory — nothing used it); "/?anything" too
   GET  /shop, /shop/rings/gold-ring, /shop/rings/silver-ring,
-       /education/diamonds, /about, /about/team, /p/12345,
+       /education/diamonds, /diamonds, /diamonds/round, /about,
+       /about/team, /p/12345,
        /shop/cart-demo (a cart drawer a button opens, a card with a CSS
        hover state — for saved states, ⇧P)
   GET  /old-shop       302 → /shop (an address that moved)
@@ -151,6 +152,9 @@ HOUSE_PAGES = {
     "/shop/rings/gold-ring": ("Gold Ring", "Gold ring", '<p class="price">€ 420</p><p>18k yellow gold, hand-finished.</p><button type="button">Add to bag</button>'),
     "/shop/rings/silver-ring": ("Silver Ring", "Silver ring", '<p class="price">€ 120</p><p>Sterling silver, brushed.</p><button type="button">Add to bag</button>'),
     "/education/diamonds": ("Diamonds", "Diamonds", "<p>Cut, colour, clarity and carat, explained.</p>"),
+    # copy or move between projects: a listing at the top level, and a section page below it
+    "/diamonds": ("Diamond Listing Page", "All diamonds", '<p class="lead">Every stone we have, graded and photographed.</p>'),
+    "/diamonds/round": ("Round", "Round diamonds", "<p>The classic brilliant cut.</p>"),
     "/about": ("About", "About us", '<p>A family workshop since 1921.</p><p><a id="team-new-tab" href="/about/team" target="_blank">Meet the team</a></p>'),
     "/about/team": ("Team", "Our team", "<p>Twelve goldsmiths and one very patient bookkeeper.</p>"),
     "/p/12345": ("Order 12345", "Order 12345", "<p>Thank you — your order is on its way.</p>"),

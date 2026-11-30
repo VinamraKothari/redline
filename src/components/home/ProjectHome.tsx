@@ -40,8 +40,9 @@ import { PageTile } from "./PageTile";
 import { AutoPagesSwitch } from "./AutoPagesSwitch";
 import { MakeTabDialog, StatesNotice, type AdoptedPage } from "./States";
 import { BottomDock, DeletePagesDialog, DragStack, SelectionBar, type StatesChoice } from "./SelectionBar";
-import { MergeDialog, MergeDone, MergedPagesDialog, type MergeOutcome } from "./MergeDialog";
-import { MERGED_ELSEWHERE, MERGED_GONE } from "@/lib/pages/merged";
+import { MergeDialog, MergeDone, MovedAwayDialog, type MergeOutcome } from "./MergeDialog";
+import { BroughtInDialog, TransferDialog, TransferDone, transferSentence, undoneSentence } from "./TransferDialog";
+import { MERGED_ELSEWHERE, MERGED_GONE, MOVED_ELSEWHERE } from "@/lib/pages/merged";
 import { bandSelect, clickSelect, folderKey, folderOfKey, forEachItem, forEachPage, intersects, itemsLabel, sameSet, type Box, type Modifiers, type Point } from "./selection";
 
 /** An open rubber band, kept in a ref: pointer moves and the auto-scroll loop update it without a render each. */
@@ -76,7 +77,8 @@ interface Loaded {
   counts: Record<string, OpenThreadCount>;
   members: ProjectMember[];
   invites: ProjectInvite[];
-  merged_count: number;
+  moved_away: number;
+  brought_in: number;
 }
 
 /** Pages and folders on their way somewhere: a drag, or the "Move to folder…" / delete dialogs. */
@@ -94,10 +96,11 @@ const CRUMBS_SHOWN = 4;
  * subfolders, then its pages (route /p/[id]/f/[fid], at any depth). Pages and
  * folders are created where you stand. `mergeId` (?merge=<page>) opens the
  * merge dialog for that page once the project has loaded; `mergedNote`
- * (?merged=elsewhere|gone) is where a link to a merged page ended up when
- * its comments can't be followed.
+ * (?merged=elsewhere|gone|moved) is where a link to a merged page ended up
+ * when its comments can't be followed, or to a page moved to a project the
+ * visitor isn't in.
  */
-export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string; folderId?: string; mergeId?: string; mergedNote?: "elsewhere" | "gone" }) {
+export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string; folderId?: string; mergeId?: string; mergedNote?: "elsewhere" | "gone" | "moved" }) {
   const router = useRouter();
   const me = useMe();
   const [data, setData] = useState<Loaded | null>(null);
@@ -115,11 +118,17 @@ export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string;
   const [switching, setSwitching] = useState(false);
   // the frozen page "Make this a tab of…" was asked for
   const [tabbing, setTabbing] = useState<PublicReview | null>(null);
-  // the page(s) "Merge…" was asked for, the notice after a merge, and the Merged pages list
+  // the page(s) "Merge…" was asked for, the notice after a merge, and the Moved away list
   const [merging, setMerging] = useState<PublicReview[] | null>(null);
+  // opened by ?merge= (the workspace's "2 pages share this address" chip): only the pages at that address
+  const [mergingSameAddress, setMergingSameAddress] = useState(false);
   const [mergeDone, setMergeDone] = useState<MergeOutcome | null>(null);
   const [mergedOpen, setMergedOpen] = useState(false);
-  const [mergedInfo, setMergedInfo] = useState(mergedNote ? (mergedNote === "elsewhere" ? MERGED_ELSEWHERE : MERGED_GONE) : null);
+  // "Copy or move to…" for one page, the notice after a copy or move (with Undo), and the Brought in list
+  const [transferring, setTransferring] = useState<PublicReview | null>(null);
+  const [transferDone, setTransferDone] = useState<{ text: string; merges: string[]; open: { id: string; title: string } | null } | null>(null);
+  const [broughtOpen, setBroughtOpen] = useState(false);
+  const [mergedInfo, setMergedInfo] = useState(mergedNote ? { elsewhere: MERGED_ELSEWHERE, gone: MERGED_GONE, moved: MOVED_ELSEWHERE }[mergedNote] : null);
   const fileRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const dragImage = useRef<HTMLDivElement>(null);
@@ -159,7 +168,10 @@ export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string;
         if (!mergeId || askedMerge.current) return;
         askedMerge.current = true;
         const r = d.reviews.find((x) => x.id === mergeId);
-        if (r && d.project.role !== "view" && d.features.merge) setMerging([r]);
+        if (r && d.project.role !== "view" && d.features.merge) {
+          setMergingSameAddress(true);
+          setMerging([r]);
+        }
         else setError(r ? "You can't merge pages in this project." : "That page isn't in this project any more.");
         router.replace(`/p/${id}`);
       })
@@ -181,7 +193,9 @@ export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string;
   const admin = role === "admin";
   const here = folderId ?? null;
   const canMerge = canEdit && Boolean(data?.features.merge);
-  const mergedCount = folderId ? 0 : (data?.merged_count ?? 0);
+  const canTransfer = canEdit && Boolean(data?.features.copy);
+  const movedAwayCount = folderId ? 0 : (data?.moved_away ?? 0);
+  const broughtInCount = folderId ? 0 : (data?.brought_in ?? 0);
 
   // the folder tree and everything the cards show about it, worked out once per load or change
   const derived = useMemo(() => {
@@ -481,6 +495,10 @@ export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string;
   const requestMerge = useCallback((rid: string) => {
     const r = view.current.data?.reviews.find((x) => x.id === rid);
     if (r) setMerging([r]);
+  }, []);
+  const requestTransfer = useCallback((rid: string) => {
+    const r = view.current.data?.reviews.find((x) => x.id === rid);
+    if (r) setTransferring(r);
   }, []);
 
   /** "Undo" on the notice after a merge: the merges go back, the last first. */
@@ -1006,7 +1024,8 @@ export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string;
                     onDragStart={tileDragStart}
                     onRequestMove={requestMove}
                     onRequestTab={canEdit && data.features.states && r.mode === "frozen" && !derived.statesOf.has(r.id) ? requestTab : undefined}
-                    onRequestMerge={canMerge && r.kind !== "state" ? requestMerge : undefined}
+                    onRequestMerge={canMerge && !canTransfer && r.kind !== "state" ? requestMerge : undefined}
+                    onRequestTransfer={canTransfer && r.kind !== "state" ? requestTransfer : undefined}
                     onDelete={deletePages}
                     mayDelete={mayDeleteReview}
                     onChanged={reload}
@@ -1017,11 +1036,16 @@ export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string;
             )}
           </section>
 
-          {(admin || mergedCount > 0) && !folderId && (
+          {(admin || movedAwayCount > 0 || broughtInCount > 0) && !folderId && (
             <section className="mt-16 flex flex-wrap gap-x-6 gap-y-2 border-t border-line pt-6">
-              {mergedCount > 0 && (
+              {broughtInCount > 0 && (
+                <button type="button" onClick={() => setBroughtOpen(true)} className="text-[12px] text-ink-3 hover:text-ink">
+                  Brought in ({broughtInCount})
+                </button>
+              )}
+              {movedAwayCount > 0 && (
                 <button type="button" onClick={() => setMergedOpen(true)} className="text-[12px] text-ink-3 hover:text-ink">
-                  Merged pages ({mergedCount})
+                  Moved away ({movedAwayCount})
                 </button>
               )}
               {admin && (
@@ -1042,6 +1066,20 @@ export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string;
 
         <BottomDock notice={notice} onDismiss={() => setNotice(null)}>
           {mergeDone && <MergeDone outcome={mergeDone} onUndo={() => void undoMerges(mergeDone)} onDismiss={() => setMergeDone(null)} />}
+          {transferDone && (
+            <TransferDone
+              text={transferDone.text}
+              merges={transferDone.merges}
+              open={transferDone.open}
+              onUndone={(undone) => {
+                if (undone.length) setNotice(undone.length === 1 ? undoneSentence(undone[0], transferDone.open?.title ?? "the page") : `Undone (${undone.length} pages).`);
+                setTransferDone(null);
+                reload();
+              }}
+              onError={setNotice}
+              onDismiss={() => setTransferDone(null)}
+            />
+          )}
           {sel.size > 0 && (
             <SelectionBar
               folders={pickedFolders.length}
@@ -1138,7 +1176,11 @@ export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string;
             sources={merging}
             pages={data.reviews}
             tree={tree}
-            onClose={() => setMerging(null)}
+            sameAddressOnly={mergingSameAddress}
+            onClose={() => {
+              setMerging(null);
+              setMergingSameAddress(false);
+            }}
             onMerged={(outcome) => {
               setSelected(new Set());
               setMergeDone(outcome);
@@ -1146,18 +1188,54 @@ export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string;
             }}
           />
         )}
+        {data && transferring && (
+          <TransferDialog
+            source={transferring}
+            projectName={data.project.name}
+            pages={data.reviews}
+            tree={tree}
+            onClose={() => setTransferring(null)}
+            onDone={(result) => {
+              setMergeDone(null);
+              setTransferDone({ text: transferSentence(result, transferring.title), merges: [result.merge.id], open: { id: result.page.id, title: result.page.title } });
+              reload();
+            }}
+          />
+        )}
+        {broughtOpen && (
+          <BroughtInDialog
+            projectId={id}
+            onClose={() => setBroughtOpen(false)}
+            onChanged={() => {
+              setTransferDone(null);
+              reload();
+            }}
+          />
+        )}
         {mergedOpen && (
-          <MergedPagesDialog
+          <MovedAwayDialog
             projectId={id}
             onClose={() => setMergedOpen(false)}
             onChanged={() => {
               // the notice of a merge just undone or deleted here would offer what no longer exists
               setMergeDone(null);
+              setTransferDone(null);
               reload();
             }}
           />
         )}
-        {bulk === "project" && <MoveToProjectDialog reviews={picked} onClose={() => setBulk(null)} onMoved={afterBulkMove} onError={setNotice} />}
+        {bulk === "project" && (
+          <MoveToProjectDialog
+            reviews={picked}
+            undoable={Boolean(data?.features.copy)}
+            onClose={() => setBulk(null)}
+            onMoved={(done) => {
+              if (done?.merges.length) setTransferDone(done);
+              afterBulkMove();
+            }}
+            onError={setNotice}
+          />
+        )}
         {bulk === "delete" && (
           <DeletePagesDialog selected={picked.length} deletable={deletable} statesOf={(pid) => derived.statesOf.get(pid)} mayDelete={mayDeleteReview} onClose={() => setBulk(null)} onDelete={deletePages} />
         )}

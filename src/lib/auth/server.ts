@@ -142,7 +142,7 @@ export function atLeast(role: Role | null, min: Role): boolean {
  * Loads a review and the caller's role in its project; 404 when invisible.
  * A page that was merged into another answers 410 with `merged_into` (where
  * its comments are now), so a workspace still open on it can follow; only
- * what "Merged pages" does with it (`archived: true`) gets the page itself.
+ * what "Moved away" does with it (`archived: true`) gets the page itself.
  */
 export async function reviewAccess(reviewId: string, min: Role = "view", opts?: { archived?: boolean }): Promise<{ user: SessionUser; review: Review; role: Role }> {
   const user = await requireUser();

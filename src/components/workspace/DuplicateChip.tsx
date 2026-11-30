@@ -12,7 +12,7 @@ import { isPending, useStore } from "@/lib/store";
  * Auto pages, or moved in from another project): a quiet chip says so, and
  * — for editors — opens the merge dialog for this page on the project page,
  * with the other pages at this address at the top (docs/auto-pages.md, "Merge").
- * Merged pages are no longer in the page index, so the chip goes once they are one.
+ * Merged pages (under Moved away) are no longer in the page index, so the chip goes once they are one.
  */
 export function DuplicateChip() {
   const review = useStore((s) => s.review);

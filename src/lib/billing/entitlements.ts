@@ -162,7 +162,7 @@ export async function assertCanAddPage(projectId: string, mode: "live" | "upload
 /**
  * Bringing a merged page back ("Undo merge") needs room like adding a page —
  * otherwise merge, add, undo would grow a project past its plan. Nothing is
- * lost meanwhile: the page waits in Merged pages.
+ * lost meanwhile: the page waits in Moved away.
  */
 export async function assertCanRestorePage(projectId: string, title: string, callerId: string): Promise<void> {
   const o = await planForProject(projectId);

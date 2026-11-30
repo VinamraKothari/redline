@@ -27,7 +27,12 @@ export default async function ReviewPage({ params, searchParams }: PageProps<"/r
   const review = await d.getReview(id);
   if (!review || !review.project_id) notFound();
   const role = await projectRole(review.project_id, user);
-  if (!role) return <NoAccess kind="review" email={user.email} />;
+  if (!role) {
+    // an old link to a page moved to a project the caller isn't in: the project it was in says where it went
+    const from = await movedFrom(review.id, user.id);
+    if (from) redirect(`/p/${from}?merged=moved`);
+    return <NoAccess kind="review" email={user.email} />;
+  }
   // a merged page's old links open the page its comments went to, with the same ?c= (or ?copy=)
   if (review.archived_at) redirect(await mergedLink(review, sp, user.id));
   const viewOnly = role === "view" || sp.mode === "view";
@@ -47,6 +52,13 @@ export default async function ReviewPage({ params, searchParams }: PageProps<"/r
       <MergeFollow mergedFrom={typeof sp.merged === "string" ? await mergedFrom(sp.merged, id, user.id) : null} />
     </>
   );
+}
+
+/** The project a page was moved away from that the caller is in (the latest such move), or null. */
+async function movedFrom(id: string, userId: string): Promise<string | null> {
+  const d = await db();
+  for (const m of await d.listMovesOf(id)) if (await d.memberRole(m.source_project, userId)) return m.source_project;
+  return null;
 }
 
 /** The name of the page `sourceId` when it was merged into this one and the caller may know it ("“Rings (old)” was merged into this page"). */

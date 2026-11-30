@@ -62,6 +62,8 @@ function writeTextEdits<T>(res: { data: T | null; error: { message: string } | n
  */
 const missing012 = (message: string) =>
   /(relation|table) ["']?public\.(page_keys|page_events|page_merges)["']?|(page_keys|page_events|page_merges).*schema cache|column .*(auto_key|auto_pages|auto_created|auto_placed|auto_folder_id|archived_at|merged_into|parent_review_id|kind|undone_by).* does not exist|'(auto_key|auto_pages|auto_created|auto_placed|auto_folder_id|archived_at|merged_into|parent_review_id|kind|undone_by)' column .*schema cache/i.test(message);
+/** Something migration 013 adds isn't there yet (page_merges.mode / copied, or its functions). */
+const missing013 = (message: string) => /column .*(mode|copied).* does not exist|'(mode|copied)' column .*schema cache|redline_(un)?(copy_markup|relocate_page)/i.test(message);
 /**
  * What `redline_merge_pages` / `redline_unmerge_pages` (migration 012) said:
  * a refusal they raise as `redline:merge:<reason>` once both rows are locked
@@ -71,9 +73,12 @@ const missing012 = (message: string) =>
 function mergeError(error: { message: string; code?: string }): Error {
   const refused = /redline:merge:([a-z-]+)/.exec(error.message);
   if (refused) return new MergeConflict(refused[1] as MergeConflict["reason"]);
+  // "Remove copies" found copies somebody worked on since (migration 013), with how many of each
+  const changed = /redline:copy:changed:([a-z=0-9,]+)/.exec(error.message);
+  if (changed) return new MergeConflict("changed", changed[1]);
   // a write to one of the pages that raced the merge (a copy edit of the same block, a deadlock): nothing happened
   if (error.code === "23505" || error.code === "40P01") return new MergeConflict("busy");
-  if (/redline_(un)?merge_pages|could not find the function/i.test(error.message) || missing012(error.message)) return new MergeConflict("not-set-up");
+  if (/redline_(un)?merge_pages|could not find the function/i.test(error.message) || missing012(error.message) || missing013(error.message)) return new MergeConflict("not-set-up");
   return new Error(error.message);
 }
 /** A unique or primary key said no: someone else got there first. */
@@ -506,15 +511,15 @@ export const supabaseDb: DbAdapter = {
 
   /* Auto pages — tables and columns from migration 012 */
   async pagesSupport() {
-    if (support && ((support.value.auto && support.value.states && support.value.merge) || Date.now() - support.at < PROBE_AGAIN_MS)) return support.value;
+    if (support && ((support.value.auto && support.value.states && support.value.merge && support.value.copy) || Date.now() - support.at < PROBE_AGAIN_MS)) return support.value;
     const there = async (q: PromiseLike<{ error: { message: string } | null }>) => {
       const { error } = await q;
       if (!error) return true;
-      if (missing012(error.message)) return false;
+      if (missing012(error.message) || missing013(error.message)) return false;
       throw new Error(error.message);
     };
     const probe = (table: string, columns: string) => there(sb().from(table).select(columns).limit(1));
-    const [keys, folders, projects, reviews, states, events, merges] = await Promise.all([
+    const [keys, folders, projects, reviews, states, events, merges, copies] = await Promise.all([
       probe("page_keys", "page_key"),
       probe("folders", "auto_key"),
       probe("projects", "auto_pages"),
@@ -522,10 +527,12 @@ export const supabaseDb: DbAdapter = {
       probe("reviews", "kind, parent_review_id"),
       probe("page_events", "id"),
       probe("page_merges", "id, undone_by"),
+      probe("page_merges", "mode, copied"),
     ]);
     const auto = keys && folders && projects && reviews;
-    // the merge functions come in the same file as page_merges.undone_by, so the column stands for them
-    support = { value: { auto, states: states && events, merge: auto && states && events && merges }, at: Date.now() };
+    // the merge functions come in the same file as page_merges.undone_by, so the column stands for them; 013's likewise
+    const merge = auto && states && events && merges;
+    support = { value: { auto, states: states && events, merge, copy: merge && copies }, at: Date.now() };
     return support.value;
   },
   async listPageKeys(projectId) {
@@ -595,6 +602,62 @@ export const supabaseDb: DbAdapter = {
     const { data, error } = await sb().rpc("redline_unmerge_pages", { p_merge: mergeId, p_actor: actorId });
     if (error) throw mergeError(error);
     return data as PageMerge;
+  },
+  async copyMarkup(req) {
+    const { data, error } = await sb().rpc("redline_copy_markup", {
+      p_id: req.id,
+      p_source: req.source,
+      p_target: req.target,
+      p_actor: req.actorId,
+      p_include_dev: req.includeDev,
+      p_include_states: req.includeStates,
+      p_new_page: req.newPage,
+      p_source_key: req.sourceKey,
+      p_target_key: req.targetKey,
+      p_filing: req.filing,
+    });
+    if (error) throw mergeError(error);
+    return data as PageMerge;
+  },
+  async uncopyMarkup(mergeId, actorId) {
+    const { data, error } = await sb().rpc("redline_uncopy_markup", { p_merge: mergeId, p_actor: actorId });
+    if (error) throw mergeError(error);
+    return data as PageMerge;
+  },
+  async relocatePage(req) {
+    const { data, error } = await sb().rpc("redline_relocate_page", {
+      p_id: req.id,
+      p_page: req.page,
+      p_to_project: req.toProject,
+      p_folder: req.folderId,
+      p_auto: req.auto,
+      p_actor: req.actorId,
+      p_page_key: req.pageKey,
+      p_filing: req.filing,
+    });
+    if (error) throw mergeError(error);
+    return data as PageMerge;
+  },
+  async unrelocatePage(mergeId, actorId) {
+    const { data, error } = await sb().rpc("redline_unrelocate_page", { p_merge: mergeId, p_actor: actorId });
+    if (error) throw mergeError(error);
+    return data as PageMerge;
+  },
+  async listMergesInto(projectId) {
+    const { data, error } = await sb().from("page_merges").select().eq("target_project", projectId).is("undone_at", null).order("created_at", { ascending: false }).returns<PageMerge[]>();
+    if (error) {
+      if (missing012(error.message)) return [];
+      throw new Error(error.message);
+    }
+    return data ?? [];
+  },
+  async listMovesOf(reviewId) {
+    const { data, error } = await sb().from("page_merges").select().eq("source_id", reviewId).eq("target_id", reviewId).neq("mode", "copy").is("undone_at", null).order("created_at", { ascending: false }).returns<PageMerge[]>();
+    if (error) {
+      if (missing012(error.message) || missing013(error.message)) return [];
+      throw new Error(error.message);
+    }
+    return data ?? [];
   },
   async getMerge(id) {
     const { data, error } = await sb().from("page_merges").select().eq("id", id).maybeSingle<PageMerge>();

@@ -1,6 +1,6 @@
 "use client";
 
-import type { Anchor, Attachment, Comment, Folder, GrantCode, OpenThreadCount, Profile, Project, ProjectInvite, ProjectMember, Role, Shape, Subscription, TextEdit } from "./types";
+import type { Anchor, Attachment, Comment, Folder, GrantCode, OpenThreadCount, PageMerge, Profile, Project, ProjectInvite, ProjectMember, Role, Shape, Subscription, TextEdit } from "./types";
 import type { PublicReview } from "./review";
 import type { Interval, PlanId } from "./billing/plans";
 import type { PlanSource } from "./billing/entitlements";
@@ -9,6 +9,7 @@ import type { NewPromo, Promo } from "./admin/stripe-promos";
 import type { PagesSupport } from "./db/adapter";
 import type { PageIndex } from "./pages/listing";
 import type { MergedPage, MergePreview } from "./pages/merge";
+import type { Arrival, Destination, MovedAway, TransferMode, TransferPlan, TransferResult, TransferTo } from "./pages/transfer";
 import { MERGED_AWAY_EVENT, type MergedAway } from "./pages/merge-carry";
 
 /** Body of a copy-edit save (`api.textEdits.put`). */
@@ -169,8 +170,10 @@ export const api = {
       counts: Record<string, OpenThreadCount>;
       members: ProjectMember[];
       invites: ProjectInvite[];
-      /** how many pages were merged into others (Merged pages); 0 before migration 012 */
-      merged_count: number;
+      /** "Moved away (n)": pages merged into others, and pages moved to other projects; 0 before migration 012 */
+      moved_away: number;
+      /** "Brought in (n)": what was copied, merged or moved into this project from elsewhere */
+      brought_in: number;
     }>(`/api/projects/${id}`, { cache: "no-store" });
   },
   renameProject(id: string, name: string) {
@@ -467,11 +470,36 @@ export const mergeApi = {
   merge(reviewId: string, into: string, opts: { includeDev: boolean; confirm: boolean }) {
     return call<{ merge: { id: string } }>(`/api/reviews/${reviewId}/merge`, { method: "POST", body: JSON.stringify({ into, include_dev: opts.includeDev, confirm: opts.confirm }) });
   },
+  /** undoes a merge, a copy ("Remove copies") or a move to another project */
   undo(mergeId: string) {
-    return call<{ merge: { id: string; source_id: string; target_id: string; undone?: { comments: string[]; shapes: string[]; text_edits: string[]; states: string[] } | null } }>(`/api/merges/${mergeId}/undo`, { method: "POST" });
+    return call<{ merge: PageMerge }>(`/api/merges/${mergeId}/undo`, { method: "POST" });
   },
-  /** the project's "Merged pages" */
+  /** the project's "Moved away": merged pages, and pages moved to other projects */
   list(projectId: string) {
-    return call<{ pages: MergedPage[] }>(`/api/projects/${projectId}/merges`, { cache: "no-store" });
+    return call<{ pages: MergedPage[]; moved: MovedAway[] }>(`/api/projects/${projectId}/merges`, { cache: "no-store" });
+  },
+  /** the project's "Brought in" */
+  broughtIn(projectId: string) {
+    return call<{ arrivals: Arrival[] }>(`/api/projects/${projectId}/merges?dir=in`, { cache: "no-store" });
+  },
+  /** what was copied or moved onto a page (empty for viewers) */
+  arrivals(reviewId: string) {
+    return call<{ arrivals: Arrival[] }>(`/api/reviews/${reviewId}/arrivals`, { cache: "no-store" });
+  },
+};
+
+/** "Copy or move to…" (lib/pages/transfer.ts) */
+export const transferApi = {
+  destinations(reviewId: string) {
+    return call<{ projects: Destination[] }>(`/api/reviews/${reviewId}/transfer`, { cache: "no-store" });
+  },
+  plan(reviewId: string, dest: TransferTo) {
+    const q = "page" in dest ? `page=${encodeURIComponent(dest.page)}` : `to=${encodeURIComponent(dest.project)}`;
+    return call<TransferPlan>(`/api/reviews/${reviewId}/transfer?${q}`, { cache: "no-store" });
+  },
+  /** `confirm`: a picked page at another address, after its warning */
+  run(reviewId: string, dest: TransferTo, mode: TransferMode, opts: { includeDev: boolean; confirm: boolean }) {
+    const to = "page" in dest ? { page: dest.page } : { to: dest.project };
+    return call<TransferResult>(`/api/reviews/${reviewId}/transfer`, { method: "POST", body: JSON.stringify({ ...to, mode, include_dev: opts.includeDev, confirm: opts.confirm }) });
   },
 };

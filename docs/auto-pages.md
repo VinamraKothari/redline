@@ -13,7 +13,7 @@ names, the project's switch, saved states as tabs on the project page,
 migration 012 and the API the workspace uses. **Part B** is the workspace:
 browsing the site and adding pages as you comment ("The workspace" below).
 **Part C** is the tab strip: saved states (⇧P) as tabs of their page in the
-workspace — see [Tabs](#tabs). **Part D** merges pages — see [Merge](#merge).
+workspace — see [Tabs](#tabs). **Part D** merges pages, and copies or moves them between projects — see [Copy or move](#copy-or-move).
 
 ## The switch
 
@@ -172,8 +172,10 @@ A tab is never "the page at an address": it shares its page's URL and must
 never swallow that page's comments. Saved states don't take up a page of the
 plan. Deleting a page never deletes its tabs unasked: they become separate
 pages, unless the person deleting picks "Delete them too" (see [Tabs](#tabs)).
-Moving a page to another project leaves its tabs behind as separate pages
-(and a tab moved on its own becomes a separate page first). A folder's
+Moving a page to another project with "Copy or move to…" takes its tabs
+along (and "Undo move" brings them back); before migration 013, "Move to
+project…" left them behind as separate pages (and a tab moved on its own
+becomes a separate page first). A folder's
 "Delete everything inside" doesn't count or delete a tab whose page is
 elsewhere; it moves it up like anything else it wasn't asked about.
 
@@ -253,7 +255,7 @@ it."
   folder's "Delete everything inside" detaches a tab whose page goes but which
   is filed elsewhere, and deletes those inside the folder, as it says.
 - Deleting a tab on its own: `DELETE /api/reviews/[tab id]`, logged.
-- Merging a page moves its tabs to the page that stays (see [Merge](#merge)).
+- Merging a page moves its tabs to the page that stays (see [Copy or move](#copy-or-move)).
 - Agent API: each item's `page.state_of` is `{ review_id, title }` of the
   tab's page, else `null`; a tab's folder path is its page's.
 - Jira CSV and Markdown: "Include saved states" (on by default when the page
@@ -293,7 +295,7 @@ drawing, copy edit, read state or preview is touched.
   `state.attach`, `state.detach`, `page.file`): project, page, who, details,
   when. Never deleted by the app.
 - `page_merges` — one row per merge with every id it moved, so undo puts
-  back exactly those (see [Merge](#merge)); plus the functions
+  back exactly those (see [Copy or move](#copy-or-move)); plus the functions
   `redline_merge_pages`, `redline_unmerge_pages` and the trigger
   `redline_follow_merge`, appended to the same file.
 
@@ -564,206 +566,326 @@ page" becomes "Acme".)
 - Pages added before migration 012 claim their address lazily, the first
   time it is looked up.
 
-## Merge
+## Copy or move
 
-Two pages of the same website that should be one — a page added twice
-before Auto pages existed, an old address and a new one, staging pages
-moved in from another project — are merged: everything on one page (the
-*source*) moves onto the other (the *target*), and the source is tucked away
-under **Merged pages**, from where the merge can be undone. Nothing is ever
-deleted by a merge (owner's decision D5).
+Markup belongs to the page with its **address**. "Copy or move to…" takes a
+page's markup to the page with the same address in the project you pick — the
+one that is there, or a new one filed by its address — or onto a specific
+page someone picks, in this project or another; never onto a page with
+another address unless someone picked exactly that page, after a warning. Two pages
+of a project that should be one are **merged**. Every copy, move and merge
+is logged and can be undone from where people look for it.
+
+The owner's rule: **a copy never touches the source, a move is always
+undoable, and nothing is lost.** "Remove copies" is the one place where
+Redline deletes markup on its own account, and it only ever deletes copies
+— exactly the rows one copy made, while nobody has worked on them.
 
 ### Where
 
-- A page card's menu (⋯ or right-click): **Merge into another page…**
+- A page card's menu (⋯ or right-click): **Copy or move to…** (in place of
+  the former "Move to project…" and "Merge into another page…").
 - With two or more pages selected: **Merge pages…** in the selection bar
-  (and the selection's right-click menu) — pick the page that stays.
-- A link to `/p/<project>?merge=<page>` opens the dialog for that page on the
-  project page (once; the parameter is dropped). `openMergeDialog(projectId,
-  pageId, router?)` and `mergeHref()` in `src/components/home/MergeDialog.tsx`
-  build it. The workspace shows editors a quiet chip "2 pages share this
-  address · Merge…" (on a phone, the merge icon and the count) whenever the
-  address on screen belongs to two or more pages of the project, and it
-  links there (`components/workspace/DuplicateChip.tsx`).
+  (pick the page that stays, same project); **Move to project…** moves each
+  page the way "Copy or move to…" moves it, and the notice after it undoes
+  them all.
+- A link to `/p/<project>?merge=<page>` opens the merge dialog for that page
+  (once; the parameter is dropped) — `openMergeDialog()` / `mergeHref()` in
+  `src/components/home/MergeDialog.tsx`. The workspace shows editors a quiet
+  chip "2 pages share this address · Merge…" whenever the address on screen
+  belongs to two or more pages of the project, and it links there
+  (`components/workspace/DuplicateChip.tsx`). Opened this way the dialog
+  lists **only this project's other pages at the same address** — the chip
+  is about exactly those; another address or project goes through "Copy or
+  move to…", with its warning. Before migration 013 the card's "Merge into
+  another page…" still offers every page, and a different address gets the
+  same red warning and a button that says what it means ("Merge anyway:
+  comments made on /a will show on “B” (/b) — pins may land on the wrong
+  elements"); so does "Merge pages…" on a selection.
 
-Editors and admins merge; it needs edit access to **both** pages' projects.
+Editors and admins copy and move; it needs edit access to both projects.
+Before migration 013 the card keeps "Move to project…" and "Merge into
+another page…" as they were, and the API answers 409 "Copying and moving
+pages between projects is not set up yet — run migration 013 first."
 
-### Step 1: the page that stays
+### The dialog (`components/home/TransferDialog.tsx`)
 
-This project first: pages at the **same address** at the top, then the
-folder tree; then the other projects the caller can edit (opened one at a
-time). Some pages can't be picked, and say why on their row (and in a
-sentence on hover):
+**Step 1 — where to**, two kinds of destination (the owner's correction):
 
-| Note | Why |
+- **A project** — listed first, "recommended": this project ("this
+  project"), then every other project the caller can edit. Redline finds
+  the page with the same address there (step 2). This project can only be
+  picked when another of its pages has the address (a merge); otherwise its
+  row is greyed out and says "No other page has this address here." A project whose pages are
+  all on another website (D1: another host, `www.` ignored) can't be
+  picked: "“Gem House (Live)” is for another website (gemhouse.com), so
+  markup from staging.gemhouse.com can't go there — each website keeps its
+  own comments." An empty project takes any website.
+- **Or a specific page** — "Pick a page, in this project or another…" opens
+  the page picker (`TargetPicker`): this project's pages at the same
+  address first, then its folders, then the other projects the caller can
+  edit, opened one at a time. Nothing is picked for you. Pages of another
+  website, the page itself and saved states can't be picked (a note says
+  why). This works whether Auto pages is on or off.
+
+**Step 2 — what happens**, resolved by address (`pageKey`, the canonical
+page rules of `ensure.ts`; `lib/pages/transfer.ts#planTransfer`):
+
+| There | Copy | Move |
+| --- | --- | --- |
+| another project has a page at this address — "The markup goes onto “Diamonds” (/diamonds) in Gem House (Staging) › Diamonds." | copies onto it | a merge onto it: the original goes to Moved away in its project |
+| another project has none — "A new page “Diamond Listing Page” will be created in Gem House (Staging) › Diamonds." (or "…at the top level of Gem House (Staging).") | a new page with the copies | the page itself goes (same row, everything on it) — "“Diamond Listing Page” moves to the top level of Gem House (Staging), with everything on it." |
+| this project has another page at this address | — | today's duplicate merge |
+| this project has no other page at it | — | nothing to do; "Choose another page instead…" |
+| a page picked (any project, any address of the same website) — "The markup goes onto “Home” (/) in Gem House (Staging)." | copies onto it | a merge onto it |
+
+A new page — or the page moved — is filed exactly as Auto pages would file
+it (`place.ts`, auto folders, `auto_placed`), whether Auto pages is on in
+that project or not: `/diamonds` goes inside the "Diamonds" section folder
+when the project has it, and at the root otherwise (D4: `/about` alone
+stays at the root) — and the dialog says which. Filing can also move a
+section page the project already had into a folder made for its section
+(`/shop` into a new "Shop" when `/shop/rings` arrives, D4). Both are logged
+(`folders_created`, `refiled`: each moved page with its old folder, auto
+folder and `auto_placed`), and undo takes them back (`redline_unfile`): the
+section page returns to where it was while it still sits where filing put
+it and that folder holds nothing else, and the folders made go while they
+are empty. A copy or move that is refused takes its filing back the same
+way.
+
+**Step 3 — copy or move**, radio buttons, **Copy** first and preselected:
+
+- "Copy — The original stays exactly as it is in Shopping Pages; the copy
+  gets its own comments from now on."
+- "Move — Everything goes there; the original is kept under Moved away in
+  Shopping Pages and can be undone." (with no page there: "The page itself
+  goes there with everything on it, and can be moved back.")
+
+Below: the counts ("Copies 48 comments (6 replies), 3 drawings and 1 copy
+change."), developer comments from "Compare with Figma" as a checkbox (off),
+the copy changes that don't go because the page there already changes the
+same text, and where Undo lives. The button says what happens: "Copy 48
+comments to “Diamonds”", "Copy 48 comments to Gem House (Staging)", "Move
+everything onto “Diamonds”", "Move the page to Gem House (Staging)",
+"Merge into “Rings”".
+
+**A different address** only on purpose: a page picked in step 1 ("Choose
+another page instead…" in step 2 goes back there with the pages open). A
+picked page at another address is never picked for you, and gets a red
+warning — "“Home” is a different page of the website (/). Comments made on
+/diamonds will show on “Home” (/) — pins may land on the wrong elements." —
+and the button says it too: "Copy anyway: comments made on /diamonds will
+show on “Home” (/) — pins may land on the wrong elements" (or "Move
+anyway: …"). Copy and move both work; the API needs `confirm: true`
+(409 `needs_confirm` until then). A copy onto another address doesn't claim
+the address for that page, so `/diamonds` still gets its own page later.
+Another website stays refused, for a project and for a page.
+
+### What a copy makes
+
+| Thing | |
 | --- | --- |
-| this page | the page being merged |
-| other website | a different host, `www.` ignored (D1): staging and live are never merged — `staging.x.com`, `x.com` and `shop.x.com` each keep their own comments |
-| saved state | a tab of a page; make it a separate page first |
-| uploaded file / website page | an uploaded file only merges with another uploaded file |
+| Comments | by thread, each root with all its replies, with **new ids**; author, time, resolved, anchor, viewports, title, reactions and attachments as they were. Developer threads only when ticked |
+| Drawings | all, new ids, same viewport |
+| Copy edits | all but those of a text block the page there already changes (its own wins; they're listed) |
+| Saved states (tabs) | copied as tabs of the target, with their markup — when that project's plan has saved states (frozen versions); otherwise left out, and the dialog says so. Each gets its own copy of its preview file |
+| Read state | not copied: the copies are new to everyone |
+| Attachments, recordings, snapshots | the copies point at the same stored files. Storage is never deleted — nothing in the app removes a stored file: not deleting a page, not "Delete permanently" of a merged page, not deleting a project — so a copy's images and recordings keep opening after its original is deleted (`/api/attachments/<comment>/<id>` serves inline images from the comment row itself, and redirects to the stored file otherwise) |
+| Preview | a page the copy makes gets its own copy of the preview file (previews are rewritten in place under their page's id); without one it captures its own when first opened |
+| Address | the project claims it for the target when it is the target's own address. A new page claims it before anything else, in the same transaction: when two copies of one page to one project race, the second finds the claim taken and is refused — "Someone added a page for this address to “Gem House (Staging)” at the same moment — try again: the markup will go onto that page." — so a project never gets two pages for one address. A move to another project is refused the same way |
 
-### Step 2: what moves
+The source is only read — not even its `updated_at` changes. Logged:
+`page_merges` with `mode = 'copy'` and `copied` (every new id with the id it
+came from and a fingerprint of the row as made, the tabs made, whether the
+page was made, the folders made, the claims added), and `page.copy` in
+`page_events`.
 
-The dialog says exactly what moves — "Moves 12 comments (4 replies), 3
-drawings, 2 copy changes and 1 saved state from “Rings (old)” into “Rings”.
-“Rings (old)” goes to Merged pages — you can undo this." — and, when it
-applies:
+### Moving a page to another project
 
-- **Also move developer comments from “Compare with Figma”** (off by
-  default). Left off, they stay with the merged page: a later comparison on
-  the target would find them stale and remove them.
-- **Different addresses on the same website** (D8): a warning that some pins
-  may not line up, and the button says **Merge anyway** (the API needs
-  `confirm: true`).
-- **Copy changes that stay**: a copy edit of a text block the target already
-  changes stays on the merged page (one edit per block and page), listed by
-  name.
-- **Another project**: its members will see the comments there, and they
-  leave this project.
+With no page at its address there, the page itself goes: its row changes
+project and folder (filed by its address), its tabs go along, its address
+claims in the old project are dropped and the address is claimed in the
+new one — every comment, drawing, copy edit and read mark stays on it.
+Logged as a move whose source and target are the page itself (`moved.relocate`,
+`moved.tabs`, the claims), `page.move` in both projects. It needs room in
+the target's plan (402), as moving a page always did; **Undo move** needs
+room back home and puts it in its old folder (the root when that folder is
+gone), with its tabs and claims; it is refused (409) once the page was moved
+on to yet another project.
 
-### What moves, exactly
+What people added to the page in the other project after the move **stays
+there**, the way a merge's undo leaves later threads on the target — those
+people may not be in the project it came from. Threads started after the
+move (with all their replies), drawings, copy edits and tabs made since go
+onto a new page at the same address, in the same folder, which takes over
+the page's claims there and the read marks of those threads. Replies added
+to the page's older threads go back with their thread. The undo says so:
+"“Diamond Listing Page” is back in its project. 3 comments added in the
+other project since the move stayed there, on a page at the same address."
+(`undone.stayed`, and `stayed_on` in the `page.unmove` event.)
+
+A link to a moved page opened by someone who is in the project it came from
+but not in the one it went to leads to the project it came from, which says
+"This page was moved to another project." (`/p/<id>?merged=moved`).
+
+### Merging
+
+Everything on one page (the source) moves onto the other (the target), and
+the source is tucked away under **Moved away** in its project — archived,
+never deleted on its own (D5):
 
 | Thing | |
 | --- | --- |
 | Comments | by thread: each root with all its replies; ids, authors, times, attachments unchanged. Developer threads only when ticked |
 | Drawings | all, with their viewport |
-| Copy edits | all but conflicting ones (above), which stay on the source |
+| Copy edits | all but conflicting ones, which stay on the source |
 | Saved states (tabs) | become tabs of the target; across projects they take the target's project and folder (undo gives theirs back) |
-| Read state | per person, the marks of the moved threads are merged into the target's, the later mark winning; the source's own rows are left as they are |
-| Addresses | the source's claims in `page_keys` point at the target (as aliases — or primary, for the target's own address), and the source's own address is claimed for it when nobody had; so `/r/…` links, the add-page box and Auto pages all land on the target. Claims in another project than the target's are removed (and come back on undo) |
+| Read state | per person, the marks of the moved threads are merged into the target's, the later mark winning |
+| Addresses | the source's claims point at the target; claims in another project are removed (and come back on undo) |
 | Title, folder, preview, viewport | the target keeps its own |
-| Attachments, recordings, snapshots | not moved: they are storage URLs, and storage is never deleted |
 
 The source afterwards: `archived_at` and `merged_into` set, nothing else
 changed. It is left out of every list and count — the project page,
 folders' counts and "Delete everything inside", the page switcher, the
 projects list, the plan's page limit, the page index, the Agent API — and of
-address matching. `/r/<source>[?c=…]` redirects to `/r/<target>[?c=…]` (following later
-merges), where a one-time note says "“Rings (old)” was merged into this
-page." Every per-page API call on it answers **410**, with `merged_into` and
-the target's name — but only for someone who is in the target's project.
-Anyone else (a cross-project merge) learns only that it went elsewhere: the
-link takes them to the source's project, which says "This page was merged
-into a page in another project you don't have access to." (likewise when
-the target was deleted since).
+address matching. `/r/<source>[?c=…]` redirects to `/r/<target>[?c=…]`
+(following later merges), where a one-time note says "“Rings (old)” was
+merged into this page." Every per-page API call on it answers **410**, with
+the target's name only for someone in the target's project; anyone else
+learns only that it went elsewhere. Logged: `page_merges` (every moved id)
+and `page.merge` in both projects.
 
-Every merge writes a `page_merges` row (every moved id) and a `page_events`
-row `page.merge` in the source's project — and one in the target's, when it
-is another. The admin audit log is about accounts and plans, so merges are
-not written there.
+### Undo — where it lives
 
-### Merged pages, undo, delete permanently
+- **The notice** after every copy, move and merge: what happened, **Undo**
+  and **Open** (the page that has the markup now). It stays until dismissed.
+- **"Brought in (n)"** at the bottom of the project the markup went to: every
+  copy, move and merge into it from another project that isn't undone, with
+  where it came from, when and by whom — **Remove copies**, **Undo move**,
+  **Undo merge**.
+- **"Moved away (n)"** (formerly "Merged pages") at the bottom of the project
+  it came from: merged pages (Undo merge, Delete permanently) and pages moved
+  to another project (Undo move).
+- **The line on the page's comments panel**, for editors: "48 comments were
+  moved here from “Diamond Listing Page” (Shopping Pages) · Undo", for copies
+  "…copied here from… · Remove copies", for a page moved in "This page was
+  moved here from Shopping Pages · Undo". Each viewer can dismiss it (kept in
+  the browser).
 
-"**Merged pages (n)**" is a quiet link at the bottom of the project page
-(next to "Delete this project…"); the project carries only the count
-(`merged_count`), and the list is fetched when it opens. Each merged page shows where it went,
-when and by whom, what moved and what stayed on it, and:
+**Remove copies** deletes exactly the logged copies — and only while all of
+them are as they were made. When someone replied to a copied thread, or
+edited, resolved, reacted to or moved a copied comment, changed a copied
+drawing or copy edit, or added something to a copied tab, nothing is
+deleted: "3 copied threads were replied to since — remove them by hand if
+you're sure." A page the copy made goes too, when nothing else was put on
+it (no other markup, no page merged or copied into it since); folders the
+copy made go when they're empty. Needs edit access to the project the
+copies are in.
 
-- **Undo merge** (editors with edit access to both projects, room in the plan): the page is a
-  page again, in its folder, and gets back exactly the logged rows that are
-  still on the target — plus replies written since to its threads, which
-  belong with them. A thread or drawing added to the target after the merge
-  stays there. Its tabs, address claims and read marks go back the same way.
-  Logged as `page.unmerge`. A page merged into a page that was itself merged
-  on is undone in reverse order (undo the later merge first). Right after a
-  merge, the notice by the selection bar offers **Undo** too.
-- **Delete permanently** (project admins, or whoever added the page — the
-  rule of deleting any page): after a confirmation that says what stayed on
-  it (copy changes that conflicted, developer comments left behind) is
-  deleted with it, and that what was merged stays on the target. Logged as
-  `page.purge`. Short of deleting the whole project, nothing else deletes a
-  merged page.
+**Undo merge** (edit access to both projects, room in the plan): the page is
+a page again and gets back exactly the logged rows still on the target, plus
+replies written since to its threads; a thread or drawing added to the
+target since stays there. A chain is undone in reverse order. **Delete
+permanently** (project admins, or whoever added the page) deletes a merged
+page with what stayed on it, after a confirmation; what was merged stays on
+the target (`page.purge`).
 
-Decisions where the spec was open:
-
-- **Plan limits**: a merged page never counts and merging needs no room. Undo
-  does: bringing a page back needs room like adding one (otherwise merge, add,
-  undo would grow a Free project forever). Without room it answers 402 with
-  the upgrade dialog — "The Free plan includes 3 pages per project. Delete or
-  merge a page, or upgrade to Pro, to bring “X” back." — and the page waits in
-  Merged pages, untouched.
-- **"Delete everything inside" a folder** never deletes a merged page filed
-  in it (it isn't counted either); it moves up with anything else the delete
-  wasn't asked about — to the deleted folder's parent — so undo brings the
-  page back there.
-- **The target deleted** (with its comments, as any page delete): the merged
-  page stays in Merged pages ("The page it went into was deleted since, with
-  what was moved onto it. Undo brings this page back with what stayed on
-  it."), and can be undone or deleted. Someone who isn't in the target's
-  project sees "It went into a page in another project you don't have
-  access to." instead of its name.
+Plan limits: a merged page never counts and merging needs no room; bringing
+one back does (402: "The Free plan includes 3 pages per project. Delete or
+merge a page, or upgrade to Pro, to bring “X” back."). A copy that makes a
+page needs room like adding one (402); a copy onto the page that is there
+doesn't. "Delete everything inside" a folder never deletes a merged page
+filed in it.
 
 ### Open workspaces
 
-A workspace still open on the merged page learns of it from its next request
-(410; polling clients on their next round), or at once from the `merged`
-broadcast the merge dialog sends on the page's realtime channel (Supabase),
-which only makes it ask — the 410 says where to, to those who may know.
-`components/workspace/MergeFollow.tsx` — which is about the page on screen,
-also one the site was browsed into with Auto pages — then:
+A workspace still open on a merged page learns of it from its next request
+(410), or at once from the `merged` broadcast; `MergeFollow.tsx` then goes to
+the target — or, while a comment box holds text, a recording runs or an
+upload is on its way, a bar says "This page was merged into “Rings”. What
+you're writing goes along." and the text goes along (`merge-carry.ts`).
+Workspaces on the target get the moved rows through the change feed and a
+`markup-moved` broadcast; a stale drawing save answers 409. Copies arrive as
+new rows; removed copies disappear on the next fetch.
 
-- with nothing being written, goes to the target (`?merged=<source>` for the
-  one-time note there);
-- while a comment box holds text, a recording runs or an upload is on its way
-  — or a write was just refused with 410, whose box gets its text back — it
-  stays, and a bar says "This page was merged into “Rings”. What you're
-  writing goes along." with **Go there**. What was typed goes along
-  (`lib/pages/merge-carry.ts`, sessionStorage keyed by both pages) and is
-  back in its box on the target: a new comment at its pin, a reply in its
-  thread (threads keep their ids).
+### Atomicity and races (migration 013)
 
-Workspaces on the target get the moved rows through the change feed, a
-`markup-moved` broadcast makes them fetch at once (an undo moves rows away,
-which the feed doesn't report), and the 30-second reconcile is the backstop.
-A workspace still showing a drawing that moved since (a merge, an undo) can't
-pull it back by saving it: the save answers 409 and the workspace reloads its
-drawings. (Comments and copy edits are changed by their own id, wherever they
-are, and a reply always lands with its thread.)
+Each is one call to a plpgsql function (`security definer`, `search_path`
+set, execute revoked from `public`, `anon` and `authenticated`, granted to
+`service_role`), and the local store does the same in one locked step:
 
-### Atomicity and races
-
-On Supabase a merge is one call to `redline_merge_pages` (plpgsql,
-`security definer`, execute revoked from `public`, `anon` and
-`authenticated`, granted to `service_role`): it locks both page rows in id order — so A→B and B→A at
-once queue instead of deadlocking, and the second finds its page merged and
-is refused — re-checks what can change (both pages there, neither archived
-nor a tab), moves the rows, logs them and archives the source, in one
-transaction. `redline_unmerge_pages` undoes one the same way. The local
-store (development and tests) does the same in one locked step.
-
-A comment, drawing or copy edit written at the very moment its page is
-merged away (the API let it through just before) would otherwise land on
-the archived page. The trigger `redline_follow_merge` on `comments`,
-`shapes` and `text_edits` waits for a merge holding the page and then
-sends the row where the page went; a reply always goes with its thread,
-also during an undo. The local store does the same.
-
-Before migration 012 the merge items don't show, and the API answers 409
-"Merging pages is not set up yet — run migration 012 first."
+- `redline_copy_markup` locks the source `for share` (people keep commenting
+  on it meanwhile; a merge of it waits) and the target `for update`, in id
+  order; creates the new page first when there is none; copies; claims;
+  logs. A comment written on the source during a copy is saved and isn't
+  copied when it wasn't there yet.
+- `redline_uncopy_markup` locks the target, the copied tabs and every copied
+  row before it checks them, so a reply or an edit being saved at that
+  moment is waited for and then seen (and the removal refused) — or, when the
+  removal came first, the reply to a removed copy is refused. It raises
+  `redline:copy:changed:replied=…,comments=…,drawings=…,copy=…,states=…`.
+- `redline_relocate_page` / `redline_unrelocate_page` move the page row, its
+  tabs and claims, and log it; the undo leaves later markup on a new page
+  in the other project (above).
+- `redline_unfile` takes back how a copy or move filed its page.
+- `redline_merge_pages` / `redline_unmerge_pages` (012) as before; the
+  trigger `redline_follow_merge` sends a write racing a merge where the page
+  went, and doesn't touch copies (they go to a live page).
 
 ### API
 
-- `GET /api/reviews/[id]/merge?into=<page>` — the summary: `same_address`,
-  `warning`, `moves`, `dev`, `conflicts`; 400 with the reason when the two
-  can't be merged.
-- `POST /api/reviews/[id]/merge { into, include_dev?, confirm? }` — merges;
-  409 `needs_confirm` for different addresses without `confirm`; 409 when
-  something changed in between.
-- `GET /api/projects/[id]/merges` — Merged pages (`GET /api/projects/[id]`
-  carries `merged_count`).
-- `POST /api/merges/[id]/undo` — undo (402 without room in the plan).
-- `DELETE /api/reviews/[id]` — also deletes a merged page (Delete
-  permanently).
+- `GET /api/reviews/[id]/transfer` — the projects it can go to (`refusal`
+  for another website); `?to=<project>` or `?page=<page>` — the plan:
+  `target` or `placed`, `picked`, `warning`, `modes`, counts, `dev`,
+  `conflicts`, `states_note`.
+- `POST /api/reviews/[id]/transfer { to | page, mode: "copy" | "move",
+  include_dev?, confirm? }` — answers `{ merge, kind: "copy" | "merge" |
+  "move", page, page_created, counts }`; 402 without room; 400 for another
+  website; 409 `needs_confirm` for a picked page at another address.
+- `GET /api/reviews/[id]/merge?into=…`, `POST /api/reviews/[id]/merge` — the
+  merge (another address with `confirm: true`).
+- `POST /api/merges/[id]/undo` — Undo merge, Remove copies or Undo move,
+  whichever it was (409 with the reason when it can't).
+- `GET /api/projects/[id]/merges` — Moved away (`pages`, `moved`); with
+  `?dir=in`, Brought in (`arrivals`). `GET /api/projects/[id]` carries
+  `moved_away` and `brought_in`.
+- `GET /api/reviews/[id]/arrivals` — the panel line (empty for viewers).
 
 ### Tests
 
-- `tests/merge.spec.ts` — ids moved and put back exactly, conflicts, read
-  marks, tabs, lists and counts, 410s and redirects, different hosts and
-  addresses, states and uploads, cross-project rights, Delete permanently,
-  the plan limit, folder deletes, crossed merges, the dialogs, open
-  workspaces following, the Agent API.
-- The SQL functions were run on a scratch Postgres 16 (schema + 002–012,
-  012 twice): merge then undo restores every row exactly (also across
-  projects and in a chain), crossed A→B / B→A merges (one wins, the other
-  is refused, no deadlock in 40 tries), writes racing a merge or an undo,
-  conflicting copy edits, and the revoked execute rights.
+- `tests/copy.spec.ts` — the owner's case both ways (copy: copies of every
+  comment, reply, drawing, copy edit and attachment on a new page filed by
+  its address, the source compared row by row, Auto pages finding them at
+  `/diamonds` and none on `/`, Remove copies restoring the project exactly,
+  and the copied page moving into "Diamonds" when Auto pages makes that
+  folder later; move: the page row to the other project and back into its
+  old folder),
+  copy and move onto a page that is there with a conflict, the address
+  rules (a project never onto its landing page; a picked page at another
+  address in another project after the warning, copy and move; another
+  website never), refusals after a reply or an edit, attachments after the original
+  is deleted, viewers, the Free plan; a section page moved into a new folder
+  by the filing put back on undo (copy and move); three copies of one page
+  racing to one project making one page; undo move leaving what was added
+  in the other project there; an old link of a moved page for someone only
+  in the project it left; copied tabs' own previews.
+- `tests/merge.spec.ts` — merges: ids moved and put back exactly, conflicts,
+  read marks, tabs, lists and counts, 410s and redirects, hosts and
+  addresses, cross-project rights, Delete permanently, the plan limit,
+  crossed merges, the dialogs (including a picked page at another address
+  in the same project: copied onto and moved onto after the warning, never
+  picked for you, both undone from the notice), open workspaces, the Agent
+  API.
+- On a scratch Postgres 16 (schema + 002–013, 012 and 013 twice): copy then
+  Remove copies restores every row (also with tabs, a made page and an
+  existing target with a conflicting edit), refusals after a reply, a
+  resolve or a redrawn shape, a page that got more since kept, move and undo
+  move (also with its folder gone, or moved on), the revoked rights; and
+  races — commenting on the source during a copy (not blocked, not copied),
+  a reply or an edit while copies are removed (waited for, then refused; or
+  the reply refused), a merge of the source racing a copy, a merge of the
+  copy's target racing it (the copies go along; Remove copies waits for that
+  merge's undo), 20 copies racing 20 comments, two new-page copies (and a
+  move and a copy) of one address to one project at once — one page, the
+  other refused `busy` — plus filing undone (`redline_unfile`) and undo move
+  leaving later markup on a new page, with its replies and read marks.

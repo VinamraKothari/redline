@@ -15,6 +15,17 @@ export interface ChangelogEntry {
 export const CHANGELOG: ChangelogEntry[] = [
   {
     date: "2026-11-30",
+    title: "Copy or move markup to the right page",
+    tag: "improved",
+    items: [
+      "“Copy or move to…” on a page's menu takes its comments to the page with the same address in the project you pick. Comments made on /diamonds land on that project's /diamonds — never on its landing page. When the project has no page for that address yet, one is made for it, filed by its address the way Auto pages files pages — the dialog says exactly where, at the top level or in a folder.",
+      "Copy is the default: the original stays exactly as it is, and the copy gets its own comments from now on. Move takes everything along, and can always be undone — anything people added to the page in the other project since stays there.",
+      "Undo is where you'd look for it: on the notice right after, under “Brought in” at the bottom of the project the comments went to, under “Moved away” (formerly Merged pages) in the project they came from, and in a quiet line above the page's comments.",
+      "You can still pick a specific page instead — in this project or another, even one with a different address. Then Redline says clearly that comments made on /diamonds will show on, say, “Home”, and that pins may land on the wrong elements. Pages of another website stay out of reach.",
+    ],
+  },
+  {
+    date: "2026-11-30",
     title: "Auto pages: browse a whole site, review every page",
     tag: "new",
     items: [

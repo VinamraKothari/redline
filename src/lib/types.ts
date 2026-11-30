@@ -146,14 +146,14 @@ export interface PageKeyRow {
  * section's page moved into the folder made for its section (`page.file`),
  * a page merged into another or that merge undone (`page.merge`,
  * `page.unmerge`, on both pages' projects) and a merged page deleted for good
- * from "Merged pages" (`page.purge`) — so every such change can be traced and
+ * from "Moved away" (`page.purge`) — so every such change can be traced and
  * undone.
  */
 export interface PageEvent {
   id?: number;
   project_id: string;
   review_id: string;
-  action: "state.adopt" | "state.attach" | "state.detach" | "state.create" | "state.delete" | "page.file" | "page.merge" | "page.unmerge" | "page.purge";
+  action: "state.adopt" | "state.attach" | "state.detach" | "state.create" | "state.delete" | "page.file" | "page.merge" | "page.unmerge" | "page.purge" | "page.copy" | "page.uncopy" | "page.move" | "page.unmove";
   actor_id: string | null;
   details: Record<string, unknown>;
   at: string;
@@ -439,12 +439,67 @@ export interface PageMerge {
   source_project: string;
   target_project: string;
   actor_id: string | null;
-  moved: MergeMoved;
+  /**
+   * A merge's moved ids; a page moved to another project (source = target)
+   * has `relocate` here instead; empty for a copy.
+   */
+  moved: MergeMoved & Partial<RelocateLog>;
   created_at: string;
   undone_at: string | null;
   undone_by?: string | null;
   /** what undo put back (only once undone) */
   undone?: MergeUndone | null;
+  /**
+   * Migration 013: "move" (a merge, or a page moved to another project) or
+   * "copy" (copies of a page's markup put on another page, listed in
+   * `copied`). Rows from before 013 are moves.
+   */
+  mode?: "move" | "copy";
+  copied?: CopyLog | null;
+}
+
+/** What one copy made, by id: exactly what "Remove copies" may delete (with each row's fingerprint when made). */
+export interface CopyLog {
+  comments: { id: string; from: string; sig: string }[];
+  /** the copied thread roots */
+  roots: string[];
+  shapes: { id: string; from: string; sig: string }[];
+  text_edits: { id: string; from: string; sig: string }[];
+  /** the source's copy edits not copied: the target already changes the same text block */
+  conflicts: string[];
+  /** copies of the source's saved states, as tabs of the target */
+  states: { id: string; from: string }[];
+  /** the target page was made by this copy (the project had no page at the address) */
+  page_created: boolean;
+  /** folders made to file that page, top level first */
+  folders_created: string[];
+  /** section pages that filing moved into one of those folders, and where they were */
+  refiled?: Refiled[];
+  keys_added: { project_id: string; page_key: string }[];
+  include_dev: boolean;
+}
+
+/**
+ * A section page that filing a copied or moved page moved into a new folder
+ * (`/shop` into "Shop" when `/shop/rings` came): where it was, so undo can
+ * put it back while it is still where it was put.
+ */
+export interface Refiled {
+  id: string;
+  from: string | null;
+  auto_from: string | null;
+  auto_placed: boolean;
+  to: string;
+}
+
+/** A page moved to another project: where it was, so "Undo move" puts it back. */
+export interface RelocateLog {
+  relocate: { folder_id: string | null; auto_folder_id: string | null; auto_placed: boolean };
+  tabs: { id: string; folder_id: string | null }[];
+  keys_dropped: { project_id: string; page_key: string; kind: "primary" | "alias" }[];
+  keys_added: { project_id: string; page_key: string }[];
+  folders_created: string[];
+  refiled?: Refiled[];
 }
 
 /** What a merge moved from the source onto the target, by id. */
@@ -472,8 +527,19 @@ export interface MergeMoved {
 
 /** What an undo moved back from the target onto the source. */
 export interface MergeUndone {
+  /** what went back (a merge), or was deleted (copies) */
   comments: string[];
   shapes: string[];
   text_edits: string[];
+  /** saved states that went back, or copies of them deleted; a page moved back to its project: its tabs */
   states: string[];
+  /** "Remove copies": the page the copy had made was removed too */
+  page_removed?: boolean;
+  /** a page moved back to its project: the folder it went back in (null: the root, its folder was deleted since) */
+  folder_id?: string | null;
+  /**
+   * A page moved back: what people had added to it in the other project since
+   * the move, which stayed there on a new page at the same address.
+   */
+  stayed?: { page: string; comments: string[]; shapes: string[]; text_edits: string[]; states: string[] } | null;
 }

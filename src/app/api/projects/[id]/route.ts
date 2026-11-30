@@ -4,6 +4,7 @@ import type { Project } from "@/lib/types";
 import { guarded, projectAccess } from "@/lib/auth/server";
 import { publicReview } from "@/lib/review";
 import { adoptLegacyStates, adoptedStateIds } from "@/lib/pages/states";
+import { transferCounts } from "@/lib/pages/transfer";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,8 +17,9 @@ export const dynamic = "force-dynamic";
  * (adoptLegacyStates, idempotent), and `adopted_states` lists the tabs that
  * came about that way, for the page's one-time note; `features` says what
  * migration 012 made possible, so the Auto pages switch only shows once it
- * can work. Archived (merged) pages are left out; `merged_count` says how
- * many there are.
+ * can work. Archived (merged) pages are left out; `moved_away` counts them
+ * and the pages moved to other projects, `brought_in` what came in from
+ * elsewhere (lib/pages/transfer.ts).
  */
 export const GET = guarded(async (_req: NextRequest, ctx: RouteContext<"/api/projects/[id]">) => {
   const { id } = await ctx.params;
@@ -33,8 +35,8 @@ export const GET = guarded(async (_req: NextRequest, ctx: RouteContext<"/api/pro
     role === "admin" ? d.listInvites(id) : Promise.resolve([]),
     d.pagesSupport(),
   ]);
-  // "Merged pages (n)": the count only; the list is fetched when it is opened
-  const mergedCount = features.merge ? await d.countMergedPages(id) : 0;
+  // "Moved away (n)" and "Brought in (n)": the counts only; the lists are fetched when they are opened
+  const moved = await transferCounts(d, id, listed);
   // viewers only look: what they open changes nothing
   const reviews = role === "view" ? listed : await adoptLegacyStates(d, id, listed, user.id);
   return Response.json({
@@ -47,7 +49,8 @@ export const GET = guarded(async (_req: NextRequest, ctx: RouteContext<"/api/pro
     counts,
     members,
     invites,
-    merged_count: mergedCount,
+    moved_away: moved.moved_away,
+    brought_in: moved.brought_in,
   });
 });
 
