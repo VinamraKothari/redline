@@ -31,6 +31,16 @@ export interface RealtimeHandle {
   announceReview: () => void;
 }
 
+/** The sync of the page being reviewed now; lib/pages/session.ts restarts it whenever that page changes. */
+export const RealtimeContext = { current: null as RealtimeHandle | null };
+
+/**
+ * Whether an update still belongs to the page on screen: the workspace
+ * switches pages while browsing, and a poll or event already under way
+ * for the previous page must not land on the next one.
+ */
+const current = (reviewId: string) => useStore.getState().review?.id === reviewId;
+
 /**
  * Starts syncing. Realtime needs a Supabase session on this browser (which
  * e2e test users don't have), so the decision is made once the session is
@@ -69,9 +79,11 @@ function startPolling(reviewId: string): RealtimeHandle {
     if (!alive) return;
     try {
       const [{ comments }, { shapes }, copy] = await Promise.all([api.listComments(reviewId), api.listShapes(reviewId), listTextEdits(reviewId)]);
-      mergeComments(comments);
-      mergeShapes(shapes);
-      if (copy) mergeTextEdits(copy);
+      if (alive && current(reviewId)) {
+        mergeComments(comments);
+        mergeShapes(shapes);
+        if (copy) mergeTextEdits(copy);
+      }
     } catch {
       /* offline */
     }
@@ -89,6 +101,7 @@ function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
 
   channel
     .on("postgres_changes", { event: "*", schema: "public", table: "comments", filter: `review_id=eq.${reviewId}` }, (payload) => {
+      if (!current(reviewId)) return;
       if (payload.eventType === "DELETE") {
         const old = payload.old as Partial<Comment>;
         if (old.id) st().removeComment(old.id);
@@ -97,6 +110,7 @@ function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
       }
     })
     .on("postgres_changes", { event: "*", schema: "public", table: "shapes", filter: `review_id=eq.${reviewId}` }, (payload) => {
+      if (!current(reviewId)) return;
       if (payload.eventType === "DELETE") {
         const old = payload.old as Partial<Shape>;
         if (old.id) st().removeShape(old.id);
@@ -106,6 +120,7 @@ function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
     })
     // copy edits (migration 010): without the table nothing is published and this stays quiet
     .on("postgres_changes", { event: "*", schema: "public", table: "text_edits", filter: `review_id=eq.${reviewId}` }, (payload) => {
+      if (!current(reviewId)) return;
       if (payload.eventType === "DELETE") {
         const old = payload.old as Partial<TextEdit>;
         if (old.id) st().removeTextEdit(old.id);
@@ -116,10 +131,14 @@ function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
     .on("broadcast", { event: "review" }, ({ payload }) => {
       const r = payload as { mode: string; snapshot_path: string | null; title: string };
       const cur = st().review;
-      if (cur && (cur.mode !== r.mode || cur.snapshot_path !== r.snapshot_path || cur.title !== r.title)) {
+      if (cur && cur.id === reviewId && (cur.mode !== r.mode || cur.snapshot_path !== r.snapshot_path || cur.title !== r.title)) {
         st().set({ review: { ...cur, mode: r.mode as typeof cur.mode, snapshot_path: r.snapshot_path, title: r.title } });
       }
     })
+    // This page was merged away, or markup moved onto or off it (merge dialog, another tab): fetch at once.
+    // On a merged page that request answers 410, which says — to those who may know — where it went.
+    .on("broadcast", { event: "merged" }, () => void sync())
+    .on("broadcast", { event: "markup-moved" }, () => void sync())
     .on("presence", { event: "sync" }, () => {
       const state = channel.presenceState<Viewer>();
       const me = st().viewer;
@@ -155,16 +174,18 @@ function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
 
   // Full-DELETE payloads only contain the id if REPLICA IDENTITY FULL isn't set,
   // which is what we rely on; also do a periodic reconcile to be safe.
-  const reconcile = setInterval(async () => {
+  async function sync() {
     try {
       const [{ comments }, { shapes }, copy] = await Promise.all([api.listComments(reviewId), api.listShapes(reviewId), listTextEdits(reviewId)]);
+      if (!current(reviewId)) return;
       mergeComments(comments);
       mergeShapes(shapes);
       if (copy) mergeTextEdits(copy);
     } catch {
       /* ignore */
     }
-  }, 30_000);
+  }
+  const reconcile = setInterval(sync, 30_000);
 
   let lastCursor = 0;
   let pending: { x: number | null; y: number | null } | null = null;
@@ -187,7 +208,7 @@ function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
     },
     announceReview: () => {
       const r = st().review;
-      if (!r) return;
+      if (!r || r.id !== reviewId) return;
       channel.send({ type: "broadcast", event: "review", payload: { mode: r.mode, snapshot_path: r.snapshot_path, title: r.title } }).catch(() => {});
     },
     track: (v) => {
@@ -205,6 +226,47 @@ function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
         .catch(() => {});
     },
   };
+}
+
+/**
+ * After a merge or its undo (from the project page): workspaces open on the
+ * merged page go to the page it went into, and those on either page fetch
+ * their comments, drawings and copy edits at once — an undo moves rows away
+ * from the target, which its change feed doesn't report. Without a live
+ * session there is nobody to tell: polling workspaces see it on their next
+ * round (the merged page's requests answer 410, and they follow).
+ */
+export async function announceMerge(e: { source: string; target: string; undone?: boolean }) {
+  const sb = supabase();
+  if (!sb) return;
+  try {
+    if (!(await sb.auth.getSession()).data.session) return;
+  } catch {
+    return;
+  }
+  const say = (reviewId: string, event: string, payload: Record<string, unknown>) =>
+    new Promise<void>((resolve) => {
+      const channel = sb.channel(`review:${reviewId}`);
+      let left = false;
+      const done = () => {
+        if (left) return;
+        left = true;
+        sb.removeChannel(channel);
+        resolve();
+      };
+      const timer = setTimeout(done, 5000);
+      channel.subscribe((status) => {
+        if (status !== "SUBSCRIBED") return;
+        channel.send({ type: "broadcast", event, payload }).finally(() => {
+          clearTimeout(timer);
+          done();
+        });
+      });
+    });
+  await Promise.all([
+    say(e.source, e.undone ? "markup-moved" : "merged", {}),
+    say(e.target, "markup-moved", {}),
+  ]);
 }
 
 function mergeComments(comments: Comment[]) {
@@ -242,4 +304,68 @@ function mergeTextEdits(edits: TextEdit[]) {
   const sorted = [...edits].sort((a, b) => a.created_at.localeCompare(b.created_at));
   if (cur.length === sorted.length && cur.every((e, i) => e.id === sorted[i].id && e.updated_at === sorted[i].updated_at)) return;
   st.setTextEdits(sorted);
+}
+
+export interface ProjectChannel {
+  stop: () => void;
+  /** tell everyone in the project that its pages changed (one was added) */
+  announce: () => void;
+  /** ask `every` again now (the switch flipped) */
+  reschedule: () => void;
+}
+
+/**
+ * "The project's pages changed" for the workspace's page index (Auto pages):
+ * a broadcast on the project's channel when Supabase realtime is available,
+ * and a poll as often as `every(realtime)` says (milliseconds; null: no
+ * poll right now). `onChange` refetches the index; it also runs when the
+ * tab comes back into view.
+ */
+export function startProjectChannel(projectId: string, onChange: () => void, every: (realtime: boolean) => number | null): ProjectChannel {
+  let stopped = false;
+  let channel: RealtimeChannel | null = null;
+  const sb = supabase();
+  let timer = 0;
+  // asked again each time: the answer changes with the project's switch
+  const schedule = () => {
+    clearTimeout(timer);
+    const ms = every(Boolean(channel));
+    if (ms === null) return;
+    timer = window.setTimeout(() => {
+      if (stopped) return;
+      onChange();
+      schedule();
+    }, ms);
+  };
+  const visible = () => {
+    if (document.visibilityState !== "visible" || stopped) return;
+    onChange();
+    schedule();
+  };
+  document.addEventListener("visibilitychange", visible);
+  void (async () => {
+    let live = false;
+    if (sb) {
+      try {
+        live = Boolean((await sb.auth.getSession()).data.session);
+      } catch {
+        live = false;
+      }
+    }
+    if (stopped) return;
+    if (live && sb) channel = sb.channel(`project:${projectId}`).on("broadcast", { event: "pages" }, () => !stopped && onChange()).subscribe();
+    schedule();
+  })();
+  return {
+    stop: () => {
+      stopped = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visible);
+      if (channel && sb) sb.removeChannel(channel);
+    },
+    announce: () => {
+      channel?.send({ type: "broadcast", event: "pages", payload: {} }).catch(() => {});
+    },
+    reschedule: () => !stopped && schedule(),
+  };
 }

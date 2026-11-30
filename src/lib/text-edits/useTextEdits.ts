@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect } from "react";
-import { api } from "@/lib/api";
 import { useStore, type TextView } from "@/lib/store";
 import { frame } from "@/lib/frame/controller";
 import { watchDocument } from "./apply";
@@ -35,24 +34,20 @@ export function cycleTextView() {
 }
 
 /**
- * Copy edits for the open review: load them, keep the frame showing them in
- * the chosen view (on load, on every change of edits or view, and when the
- * page re-renders a block), pick the view's default when the Text tool comes
- * and goes, remember the view for the tab, and follow a `?copy=<id>` link.
+ * Copy edits of the page on screen (loaded with its other markup, see
+ * lib/pages/session.ts): keep the frame showing them in the chosen view (on
+ * load, on every change of edits or view, and when the page re-renders a
+ * block), pick the view's default when the Text tool comes and goes,
+ * remember the view for the tab, and follow a `?copy=<id>` link. Switching
+ * to another page inside a single-page app puts the previous page's blocks
+ * back to the site's own copy: the next pass has none of its edits.
  */
-export function useTextEdits(reviewId: string) {
-  // load (realtime keeps them in sync afterwards)
+export function useTextEdits() {
+  const reviewId = useStore((s) => s.review?.id ?? "");
+  // the view picked for this page earlier in the tab
   useEffect(() => {
-    let alive = true;
-    api.textEdits
-      .list(reviewId)
-      .then(({ edits }) => alive && useStore.getState().setTextEdits(edits))
-      .catch(() => {});
-    const saved = readView(reviewId);
+    const saved = reviewId ? readView(reviewId) : null;
     if (saved) useStore.getState().setTextView(saved);
-    return () => {
-      alive = false;
-    };
   }, [reviewId]);
 
   // the view: a pick is remembered per review (for this tab); Changes while the Text tool is on, and back after
@@ -65,7 +60,7 @@ export function useTextEdits(reviewId: string) {
       switching = false;
     };
     return useStore.subscribe((s, p) => {
-      if (s.textView !== p.textView && !switching) {
+      if (s.textView !== p.textView && !switching && reviewId) {
         writeView(reviewId, s.textView);
         // picked by hand while the tool is on: that view stays afterwards
         if (s.mode === "text") before = null;

@@ -340,6 +340,7 @@ export function Thread({ rootId, onClose, inPanel }: { rootId: string; onClose?:
           compact
           placeholder="Reply…"
           recordTarget={root.id}
+          keepAs={`reply:${root.id}`}
           participants={participants}
           onSubmit={async (body, attachments) => {
             const { comment } = await api.createComment(review.id, {

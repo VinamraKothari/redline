@@ -1,6 +1,8 @@
 "use client";
 
 import { useStore, type Mode } from "./store";
+import { ensurePage, quietError } from "./pages/ensure-client";
+import { pageInFrame } from "./pages/session";
 import type { Attachment } from "./types";
 import { api } from "./api";
 
@@ -25,6 +27,8 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let restore: { mode: Mode } | null = null;
 /** a picker is open — a second click must not start a second recorder into the same buffer */
 let starting = false;
+/** the page the running recording was started on */
+let recordingFor: string | null = null;
 
 export function canRecord(): boolean {
   return typeof navigator !== "undefined" && !!navigator.mediaDevices?.getDisplayMedia && typeof MediaRecorder !== "undefined";
@@ -44,14 +48,22 @@ export async function startRecording(target: string): Promise<void> {
     return;
   }
   starting = true;
+  recordingFor = null;
   // Recordings are a paid feature of the project's owner: find out before a
   // single frame is captured, so nobody records two minutes for nothing.
   // A 402 opens the upgrade dialog by itself; anything else is a toast.
   if (st.review) {
     try {
-      await api.canRecord(st.review.id);
+      // The recording belongs to the comment it is for: a new comment's page (bound when its pin was
+      // placed, also when the site has moved on since), or the page of the thread replied to (on screen).
+      // A page Auto pages hasn't added yet is added first.
+      const bound = target === "draft" ? (st.draft?.page ?? pageInFrame()) : st.comments.some((c) => c.id === target) ? st.review : pageInFrame();
+      if (!bound) throw new Error("The page is still loading — try again in a moment.");
+      const page = await ensurePage(bound);
+      recordingFor = page.id;
+      await api.canRecord(page.id);
     } catch (e) {
-      if ((e as Error).name !== "PaywallRejected") st.toast((e as Error).message, "error");
+      if (!quietError(e)) st.toast((e as Error).message, "error");
       starting = false;
       return;
     }
@@ -151,7 +163,8 @@ async function finish(target: string, rec: MediaRecorder, parts: Blob[]) {
     }
   }
   if (!blob.size) return st.toast("The recording came out empty — try again.", "error");
-  const reviewId = st.review?.id;
+  // the page the recording was started on, even if the site has moved on since
+  const reviewId = recordingFor ?? st.review?.id;
   if (!reviewId) return;
   useStore.setState({ uploading: { target, progress: 0 } });
   try {

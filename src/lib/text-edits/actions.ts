@@ -1,7 +1,9 @@
 "use client";
 
 import { api } from "@/lib/api";
-import { useStore } from "@/lib/store";
+import { isPending, useStore } from "@/lib/store";
+import { ensurePage, quietError } from "@/lib/pages/ensure-client";
+import { stillOn } from "@/lib/pages/session";
 import type { TextEdit } from "@/lib/types";
 import { normalizeText, parseInline, sanitizeInline, serializeRuns } from "./sanitize";
 import { sameCopy } from "./diff";
@@ -118,13 +120,31 @@ export interface SaveInput {
    * starts a fresh edit from what the page says today.
    */
   rebase?: boolean;
+  /** the page the edit was made on (bound when editing started): saved there or not at all */
+  pageId?: string;
 }
 
-/** Save one block's copy (or reset it, when the copy is the original again). */
+/**
+ * Save one block's copy (or reset it, when the copy is the original again).
+ * A page Auto pages hasn't added yet is added first (the Text tool waits for
+ * that before it ends the edit, so a failure leaves the copy in the editor).
+ */
 export async function saveCopy(input: SaveInput): Promise<void> {
+  if (isPending(useStore.getState().review)) {
+    try {
+      await ensurePage();
+    } catch (e) {
+      if (!quietError(e)) err(e);
+      return;
+    }
+  }
   const st = useStore.getState();
   const review = st.review;
-  if (!review) return;
+  if (!review || isPending(review)) return;
+  if (input.pageId && !stillOn(input.pageId)) {
+    err(new Error("The page changed before the copy change was saved — it wasn't saved anywhere else."));
+    return;
+  }
   const { existing } = input;
   if (existing && input.rebase) return rebase(input, existing);
   const before = existing ? existing.before_html : siteLinks(sanitizeInline(input.original));

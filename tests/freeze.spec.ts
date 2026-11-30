@@ -339,16 +339,16 @@ test("“Review this page” on a page that failed to load starts clean", async 
   await expect(page.getByText(/You've clicked through to another page/)).toHaveCount(0);
 });
 
-test("⇧P keeps the hovered menu in the saved page", async ({ page }) => {
+test("⇧P keeps the hovered menu in the saved tab", async ({ page }) => {
   const frame = await createReview(page, HOVER);
   await page.keyboard.press("v");
   await hover(page, "#css-trigger");
   await expect(frame.locator("#css-panel")).toBeVisible();
   const from = page.url();
   await page.keyboard.press("Shift+P");
-  await expect(page.getByText("Save this state as a new page")).toBeVisible();
+  await expect(page.getByText("Save this state as a tab", { exact: true })).toBeVisible();
   await expect(page.getByText(/the menu or card under the pointer is included automatically/)).toBeVisible();
-  await page.getByRole("button", { name: /Save as new page/ }).click();
+  await page.getByRole("button", { name: "Save as a tab" }).click();
   await page.waitForURL((u) => /\/r\/[a-z0-9]+/.test(u.toString()) && u.toString() !== from);
   await onFrame(page, "frozen");
   await away(page);

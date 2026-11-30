@@ -23,8 +23,10 @@ export function useSiteSessionSync() {
   const frameReady = useStore((s) => s.frameReady);
   const frameError = useStore((s) => s.frameError);
   const navigatedAway = useStore((s) => s.navigatedAway);
+  const siteUrl = useStore((s) => s.siteUrl);
   const set = useStore((s) => s.set);
-  const url = review?.mode === "live" ? navigatedAway || review.url : "";
+  // the address in the frame: where a login would have landed
+  const url = review?.mode === "live" ? navigatedAway || siteUrl || review.url : "";
 
   useEffect(() => {
     if (!url || (!frameReady && !frameError)) return;
@@ -42,7 +44,7 @@ export function useSiteSessionSync() {
 /** Drop the jar for the reviewed site and reload the page signed out. */
 export async function forgetSiteSession() {
   const st = useStore.getState();
-  const url = st.navigatedAway || st.review?.url;
+  const url = st.navigatedAway || st.siteUrl || st.review?.url;
   if (!url) return;
   const wasLogin = Boolean(st.siteSession?.signedIn);
   try {

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, ChevronLeft, FolderKanban, Plus } from "lucide-react";
 import { api, type ProjectSummary } from "@/lib/api";
+import { noteOpenedExisting } from "@/lib/pages/opened";
 import { hostOf, normalizeUrl } from "@/lib/util";
 import { Logo } from "@/components/Logo";
 import { Button, Input } from "@/components/ui/primitives";
@@ -51,7 +52,8 @@ export function Start({ url, viewport }: { url: string; viewport: number }) {
         }
         projectId = (await api.createProject(n)).project.id;
       }
-      const { review } = await api.createReview({ project_id: projectId, url: target, viewport });
+      const { review, existing } = await api.createReview({ project_id: projectId, url: target, viewport });
+      if (existing) noteOpenedExisting(review.id);
       router.push(`/r/${review.id}`);
     } catch (err) {
       setError((err as Error).message);

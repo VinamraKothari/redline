@@ -8,6 +8,7 @@ import { isDevComment } from "@/lib/figma/dev";
 import { devCommentShown } from "@/lib/settings";
 import { frame } from "@/lib/frame/controller";
 import { api } from "@/lib/api";
+import { ensurePage, quietError } from "@/lib/pages/ensure-client";
 import type { Comment } from "@/lib/types";
 import { cn, initials } from "@/lib/util";
 import { pinBox, pinCentre } from "@/lib/pin";
@@ -78,7 +79,12 @@ function Pin({
   );
 }
 
-export function CommentLayer({ geom }: { geom: StageGeom }) {
+/**
+ * Pins, threads and the draft composer. `draftOnly`: the frame is between
+ * documents (or on another site) while a comment is being written — only
+ * the composer stays, so the text survives and is saved to its own page.
+ */
+export function CommentLayer({ geom, draftOnly }: { geom: StageGeom; draftOnly?: boolean }) {
   const comments = useStore((s) => s.comments);
   const viewport = useStore((s) => s.viewport);
   const showResolved = useStore((s) => s.showResolved);
@@ -101,6 +107,7 @@ export function CommentLayer({ geom }: { geom: StageGeom }) {
 
   const placed: Placed[] = useMemo(() => {
     void layoutTick; // re-place pins whenever the page layout changes
+    if (draftOnly) return [];
     // developer pins follow the panel toggle and the account's category / severity choice; the open thread always stays
     const devShown = (c: Comment) => !isDevComment(c) || c.id === activeThread || (showDevComments && devCommentShown(c.anchor?.dev, settings));
     const roots = threadRoots(comments).filter((c) => showsAt(c, viewport) && (showResolved || !c.resolved || c.id === activeThread) && devShown(c));
@@ -115,8 +122,7 @@ export function CommentLayer({ geom }: { geom: StageGeom }) {
         return { c, x: pos.x, y: pos.y, detached: pos.detached, unread, replies: replies.length };
       })
       .filter(Boolean) as Placed[];
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comments, viewport, showResolved, activeThread, layoutTick, readAt, viewer.user_id, showDevComments, settings]);
+  }, [comments, viewport, showResolved, activeThread, layoutTick, readAt, viewer.user_id, showDevComments, settings, draftOnly]);
 
   // scroll to the active thread's pin when it's opened from the panel / permalink
   useEffect(() => {
@@ -146,30 +152,41 @@ export function CommentLayer({ geom }: { geom: StageGeom }) {
     return pinBox(c.x, c.y, inv);
   };
 
+  /**
+   * Post the draft to the page it was started on — added to the project
+   * first when it isn't yet. A failure throws, and the composer puts its
+   * text back.
+   */
   async function submitDraft(body: string, attachments: Comment["attachments"], title: string, viewports?: { min: number; max: number } | null) {
-    if (!draft || !review) return;
-    try {
-      const { comment } = await api.createComment(review.id, {
-        title: title || null,
-        body,
-        attachments,
-        viewport_width: viewport,
-        anchor: {
-          selector: draft.selector,
-          fx: draft.fx,
-          fy: draft.fy,
-          px: draft.px,
-          py: draft.py,
-          region: draft.region,
-          element_label: draft.element_label,
-          viewports: viewports ?? null,
-        },
-      });
+    const d = useStore.getState().draft;
+    const target = d?.page ?? review;
+    if (!d || !target) return;
+    // asked first (a sign-in screen) and answered yes: sent then, as it is now
+    const again = () => void submitDraft(body, attachments, title, viewports).catch((e) => !quietError(e) && toast((e as Error).message, "error"));
+    const page = await ensurePage(target, { retry: again });
+    const { comment } = await api.createComment(page.id, {
+      title: title || null,
+      body,
+      attachments,
+      viewport_width: viewport,
+      anchor: {
+        selector: d.selector,
+        fx: d.fx,
+        fy: d.fy,
+        px: d.px,
+        py: d.py,
+        region: d.region,
+        element_label: d.element_label,
+        viewports: viewports ?? null,
+      },
+    });
+    set({ draft: null, activeThread: null });
+    if (useStore.getState().review?.id === page.id) {
       upsert(comment);
-      set({ draft: null, activeThread: null });
       useStore.getState().markRead(comment.id);
-    } catch (e) {
-      toast((e as Error).message, "error");
+    } else {
+      // the site moved on while it was written: it is on its own page, which shows it when opened
+      toast(`Comment added to “${page.title}”.`, "success");
     }
   }
 
@@ -343,6 +360,9 @@ export function CommentLayer({ geom }: { geom: StageGeom }) {
               onInteractOutside={(e) => (draft.dirty || useStore.getState().recording) && e.preventDefault()}
               className={cn("z-[150] w-[340px] rounded-lg bg-panel p-2.5 shadow-pop hairline pop outline-none", recording && "invisible")}
             >
+              {draft.page && review && draft.page.id !== review.id && (
+                <div className="mb-1.5 truncate px-0.5 text-[11px] text-ink-3">Saves to “{draft.page.title}”, where you started it</div>
+              )}
               {draft.element_label && (
                 <div className="mono mb-1.5 truncate px-0.5 text-[10.5px] text-ink-3" title={draft.element_label}>
                   {draft.region ? "region · " : ""}
@@ -353,6 +373,7 @@ export function CommentLayer({ geom }: { geom: StageGeom }) {
                 autoFocus
                 withTitle
                 recordTarget="draft"
+                attachTo={() => useStore.getState().draft?.page}
                 participants={participants}
                 placeholder="Leave a comment… (@ to mention)"
                 onSubmit={submitDraft}

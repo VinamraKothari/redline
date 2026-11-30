@@ -2,23 +2,29 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Camera, ChevronDown, Code2, GitCompareArrows, KeyRound, LogOut, Maximize2, Minus, Monitor, Plus, Share2, Smartphone, Snowflake, Sun, Tablet, RotateCw } from "lucide-react";
+import { Camera, ChevronDown, Code2, GitCompareArrows, KeyRound, LogOut, Maximize2, Minus, Monitor, Plus, Share2, Smartphone, Snowflake, Sun, Tablet, RotateCw, Wand2 } from "lucide-react";
 import { Logo } from "@/components/Logo";
 import { AccountMenu } from "@/components/home/AccountMenu";
 import { Avatar, IconButton, Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger, Segmented, Tip, Button } from "@/components/ui/primitives";
-import { useStore, type TextView } from "@/lib/store";
+import { isPending, useStore, type TextView } from "@/lib/store";
 import { withOriginal } from "@/lib/text-edits/sync";
 import { VIEWPORTS } from "@/lib/types";
 import { api } from "@/lib/api";
+import { openReviewed } from "@/lib/pages/open-reviewed";
+import { ensurePage, quietError } from "@/lib/pages/ensure-client";
+import { canAddPages, pageInFrame, setAutoPages, stillOn, toggleScripts } from "@/lib/pages/session";
 import { frame } from "@/lib/frame/controller";
 import { serializeDocument } from "@/lib/frame/dom";
+import { proxySrc, snapshotSrc } from "@/lib/frame/sources";
 import { forgetSiteSession, useSiteSessionSync } from "@/lib/site-session";
-import { hostOf, cn } from "@/lib/util";
+import { cn } from "@/lib/util";
+import { RealtimeContext } from "@/lib/realtime";
 import { ShareDialog } from "./ShareDialog";
 import { CaptureStateDialog } from "./CaptureStateDialog";
 import { FigmaCompareDialog } from "./FigmaCompareDialog";
 import { PageSwitcher } from "./PageSwitcher";
-import { RealtimeContext } from "./Workspace";
+import { AddressField } from "./AddressField";
+import { DuplicateChip } from "./DuplicateChip";
 
 const KIND_ICON = { desktop: Monitor, tablet: Tablet, mobile: Smartphone } as const;
 
@@ -32,6 +38,9 @@ export function TopBar() {
   const viewer = useStore((s) => s.viewer);
   const viewOnly = useStore((s) => s.viewOnly);
   const scripts = useStore((s) => s.scripts);
+  const navigatedAway = useStore((s) => s.navigatedAway);
+  /** Auto pages paused on another website or on the live site of a frozen page */
+  const paused = useStore((s) => Boolean(s.autoStop));
   const set = useStore((s) => s.set);
   const [share, setShare] = useState(false);
   const [captureState, setCaptureState] = useState(false);
@@ -45,7 +54,7 @@ export function TopBar() {
   captureOpen.current = captureState;
 
   /**
-   * Open or close "Save this state as a new page". From the keyboard (⇧P)
+   * Open or close "Save this state as a tab". From the keyboard (⇧P)
    * the pointer is still on the page as the dialog opens: hold what it
    * hovers before the dialog covers the page, so the saved state has the
    * open menu or hovered card; let go when the dialog closes. (The toolbar
@@ -62,6 +71,8 @@ export function TopBar() {
       f.releaseHover();
     }
     setCaptureState(open);
+    // the tab strip shows while a tab is being saved, with the new tab to come
+    useStore.getState().set({ savingState: open });
   }
 
   const vp = VIEWPORTS.find((v) => v.width === viewport);
@@ -80,21 +91,21 @@ export function TopBar() {
   useEffect(() => {
     const share = () => setShare((o) => !o);
     const capture = () => setCapture(!captureOpen.current, true);
+    // the strip's "+" (the pointer is on the button: nothing on the page is hovered to hold)
+    const captureButton = () => setCapture(true);
     const figma = () => setFigmaOpen((o) => !o);
     const freeze = () => void toggleFreeze();
-    const scriptsToggle = () => {
-      const st = useStore.getState();
-      if (st.review?.mode !== "live") return;
-      st.set({ scripts: !st.scripts, frameReady: false, frameError: null, navigatedAway: null, hover: null, selected: null, measureTarget: null });
-    };
+    const scriptsToggle = () => toggleScripts();
     window.addEventListener("redline:share", share);
     window.addEventListener("redline:capture-state", capture);
+    window.addEventListener("redline:capture-state-button", captureButton);
     window.addEventListener("redline:figma", figma);
     window.addEventListener("redline:freeze", freeze);
     window.addEventListener("redline:scripts", scriptsToggle);
     return () => {
       window.removeEventListener("redline:share", share);
       window.removeEventListener("redline:capture-state", capture);
+      window.removeEventListener("redline:capture-state-button", captureButton);
       window.removeEventListener("redline:figma", figma);
       window.removeEventListener("redline:freeze", freeze);
       window.removeEventListener("redline:scripts", scriptsToggle);
@@ -104,7 +115,8 @@ export function TopBar() {
 
   /** `anyway`: the reviewer saw the "address changed" warning and freezes all the same. */
   async function toggleFreeze(anyway = false) {
-    if (!review || review.mode === "upload" || freezeBusy.current) return;
+    // a saved state (tab) is frozen for good: freezing works on "Page"
+    if (!review || review.mode === "upload" || review.kind === "state" || freezeBusy.current) return;
     freezeBusy.current = true;
     try {
       if (review.mode === "frozen") await unfreeze(review.id);
@@ -126,7 +138,8 @@ export function TopBar() {
       const { review: r } = await api.patchReview(id, { mode: "live" });
       f.scrollAfterLoad(scroll);
       leaveFrame();
-      set({ review: r });
+      set({ review: r, frozenFrom: null });
+      f.load(proxySrc(r.url, st.scripts));
       RealtimeContext.current?.announceReview();
       st.toast("Back to the live page.", "success");
     } catch (e) {
@@ -139,8 +152,8 @@ export function TopBar() {
     const st = useStore.getState();
     if (!st.review?.project_id) return;
     try {
-      const { review: r } = await api.createReview({ project_id: st.review.project_id, url: target, viewport: st.viewport });
-      router.push(`/r/${r.id}`);
+      const { review: r, existing } = await api.createReview({ project_id: st.review.project_id, url: target, viewport: st.viewport });
+      openReviewed(router, r.id, existing, st.review.id);
     } catch (e) {
       st.toast((e as Error).message, "error");
     }
@@ -149,6 +162,12 @@ export function TopBar() {
   async function freezeHere(id: string, url: string, anyway: boolean) {
     const st = useStore.getState();
     const f = frame();
+    // With Auto pages the page on screen is the page in the frame — except on another website, or
+    // the live site of a page that is frozen already (the banner says which)
+    if (st.autoPages && st.navigatedAway) {
+      st.toast(st.autoStop?.kind === "frozen-live" ? "This page is frozen already — “Show frozen version” opens it." : "This address is on another website, so it can't be frozen here.", "error");
+      return;
+    }
     // The review's address stays the same when it's frozen, so freezing a
     // page the reviewer clicked through to would file it under the wrong
     // one. That is another document (the banner says so): refuse.
@@ -163,7 +182,7 @@ export function TopBar() {
     // Moved inside the same document by the site's router after the
     // reviewer clicked something: likely another page, but the signal is
     // softer — ask, and let them freeze it anyway.
-    const moved = st.frameReady && !anyway ? f.movedTo() : null;
+    const moved = st.frameReady && !anyway && !st.autoPages ? f.movedTo() : null;
     if (moved) {
       st.toast(`This page's address changed to ${moved} since it loaded. Freeze it anyway, or press R to reload the reviewed page first.`, "info", {
         label: "Freeze anyway",
@@ -176,6 +195,22 @@ export function TopBar() {
       st.toast("The page hasn't loaded yet.", "error");
       return;
     }
+    // the page frozen is the one whose document the frame shows now (Auto pages: decided for its address)
+    const bound = pageInFrame();
+    if (!bound || bound.id !== id) {
+      st.toast("The page is still loading — try again in a moment.", "error");
+      return;
+    }
+    // a page Auto pages hasn't added yet is added first, and frozen as that page
+    let page = { id, url };
+    if (isPending(bound)) {
+      try {
+        page = await ensurePage(bound);
+      } catch (e) {
+        if (!quietError(e)) st.toast((e as Error).message, "error");
+        return;
+      }
+    }
     setFreezing(true);
     // Freeze what the reviewer sees: hold the hovered card, open menu or
     // focused field before warmUp scrolls the page (which would move the
@@ -187,7 +222,7 @@ export function TopBar() {
     try {
       await f.warmUp();
       // copy edits stay in Redline: the frozen page is the site's own copy
-      html = withOriginal(() => serializeDocument(doc, url));
+      html = withOriginal(() => serializeDocument(doc, page.url));
     } catch (e) {
       setFreezing(false);
       st.dismissToast(capturing);
@@ -197,10 +232,14 @@ export function TopBar() {
       if (held.took) f.releaseHover();
     }
     try {
-      const { review: r } = await api.freeze(id, html);
+      // the site moved on to another page while it was captured: that capture is of no page
+      if (!stillOn(page.id)) throw new Error("The page changed while it was captured — nothing was frozen.");
+      const { review: r } = await api.freeze(page.id, html);
       f.scrollAfterLoad(scroll);
       leaveFrame();
-      set({ review: r });
+      // browsing pauses on the frozen copy; "Back to the live site" carries on (Auto pages)
+      set({ review: r, frozenFrom: useStore.getState().autoPages ? useStore.getState().siteUrl : null });
+      f.load(snapshotSrc(r));
       RealtimeContext.current?.announceReview();
       st.dismissToast(capturing);
       st.toast(held.hover > 0 ? "Frozen with what you were hovering. Everyone now sees this exact version." : "Frozen. Everyone now sees this exact version.", "success");
@@ -220,21 +259,19 @@ export function TopBar() {
       {/* title + url (on a phone the title keeps some room before the controls) */}
       <div className="flex min-w-0 items-center gap-2 max-sm:min-w-[84px] max-sm:shrink">
         <PageSwitcher />
-        {review && !review.url.startsWith("upload://") && (
-          <a
-            href={review.url}
-            target="_blank"
-            rel="noreferrer"
-            className="hidden truncate text-[12px] text-ink-3 hover:text-ink md:inline"
-            title={review.url}
-          >
-            {hostOf(review.url)}
-          </a>
-        )}
+        {review && !review.url.startsWith("upload://") && <AddressField />}
+        {review && isPending(review) && !navigatedAway && <PendingChip />}
+        <DuplicateChip />
         {review?.mode === "live" && <SiteLogin />}
-        {review?.mode === "frozen" && (
+        {review?.mode === "frozen" && !paused && review.kind !== "state" && (
           <span className="inline-flex items-center gap-1 rounded-full bg-blue-soft px-2 py-0.5 text-[11px] font-medium text-blue">
             <Snowflake size={11} /> Frozen
+          </span>
+        )}
+        {/* a tab of the page (StateTabs): a picture of one state of it, not the page frozen */}
+        {review?.kind === "state" && !paused && (
+          <span data-testid="state-chip" className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-blue-soft px-2 py-0.5 text-[11px] font-medium text-blue">
+            <Camera size={11} /> Saved state
           </span>
         )}
         {review?.mode === "upload" && (
@@ -244,6 +281,7 @@ export function TopBar() {
 
       <div className="flex-1" />
 
+      <AutoPagesToggle />
       <TextViewSwitch />
 
       {/* viewport */}
@@ -296,7 +334,7 @@ export function TopBar() {
         </Tip>
       </div>
 
-      <Tip label="Reload page" kbd="R" side="bottom">
+      <Tip label={useStore.getState().autoPages ? "Reload this page of the site" : "Reload page"} kbd="R" side="bottom">
         <IconButton className="max-sm:hidden" onClick={() => window.dispatchEvent(new CustomEvent("redline:reload"))}>
           <RotateCw size={15} />
         </IconButton>
@@ -312,9 +350,7 @@ export function TopBar() {
             active={!scripts}
             aria-label={scripts ? "Site scripts: on" : "Site scripts: off"}
             className="max-sm:hidden"
-            onClick={() => {
-              set({ scripts: !scripts, frameReady: false, frameError: null, navigatedAway: null, hover: null, selected: null, measureTarget: null });
-            }}
+            onClick={toggleScripts}
           >
             <Code2 size={15} />
           </IconButton>
@@ -333,7 +369,8 @@ export function TopBar() {
 
       <div className="mx-1 h-5 w-px bg-line max-sm:hidden" />
 
-      {!viewOnly && review && review.mode !== "upload" && (
+      {/* nothing to freeze or unfreeze while the frame shows no page of the project (another website, the live site of a frozen page) */}
+      {!viewOnly && review && review.mode !== "upload" && review.kind !== "state" && !paused && (
         <Tip label={review.mode === "frozen" ? "Unfreeze — go back to the live page" : "Freeze — capture this exact version for everyone"} kbd="⇧F" side="bottom">
           <IconButton className="max-sm:hidden" onClick={() => void toggleFreeze()} disabled={freezing} active={review.mode === "frozen"}>
             {review.mode === "frozen" ? <Sun size={15} /> : <Snowflake size={15} />}
@@ -350,8 +387,8 @@ export function TopBar() {
       )}
 
       {!viewOnly && review && (
-        <Tip label="Save this state as a new page — open drawer, dialog or locked menu, kept for everyone" kbd="⇧P" side="bottom">
-          <IconButton className="max-sm:hidden" onClick={() => setCapture(true)} aria-label="Save this state as a new page">
+        <Tip label={review.mode === "upload" ? "Save this state as a new page — open drawer, dialog or locked menu, kept for everyone" : "Save this state as a tab — open drawer, dialog or hovered card, kept for everyone"} kbd="⇧P" side="bottom">
+          <IconButton className="max-sm:hidden" onClick={() => setCapture(true)} aria-label={review.mode === "upload" ? "Save this state as a new page" : "Save this state as a tab"}>
             <Camera size={15} />
           </IconButton>
         </Tip>
@@ -375,6 +412,104 @@ export function TopBar() {
         <AccountMenu size={26} />
       </div>
     </header>
+  );
+}
+
+/**
+ * A page Auto pages reached that the project doesn't have yet: it is added
+ * with the first comment, drawing or copy change — or now, with "Add now".
+ */
+function PendingChip() {
+  const [busy, setBusy] = useState(false);
+  const editor = canAddPages();
+  async function add() {
+    setBusy(true);
+    try {
+      await ensurePage();
+    } catch (e) {
+      if (!quietError(e)) useStore.getState().toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <span className="flex shrink-0 items-center gap-1">
+      <Tip label={editor ? "This address isn't a page of the project yet. Your first comment, drawing or copy change adds it — or add it now." : "This address isn't a page of the project yet. An editor adds it by commenting on it."} side="bottom">
+        {/* on the narrowest phones an editor's "Add" says it all, and the page's name keeps the room */}
+        <span data-testid="pending-chip" tabIndex={0} className={cn("whitespace-nowrap rounded-full bg-hover px-2 py-0.5 text-[11px] font-medium text-ink-2 outline-none", editor && "max-[400px]:hidden")}>
+          <span className="max-sm:hidden">Not in the project yet</span>
+          {/* phones: the short form, so viewers get the cue too and "Add now" doesn't stand alone */}
+          <span className="sm:hidden">New</span>
+        </span>
+      </Tip>
+      {editor && (
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => void add()} className="h-6 px-2 text-[11.5px]">
+          {busy ? (
+            "Adding…"
+          ) : (
+            <>
+              <span className="max-[400px]:hidden">Add now</span>
+              <span className="min-[401px]:hidden">Add</span>
+            </>
+          )}
+        </Button>
+      )}
+    </span>
+  );
+}
+
+const AUTO_TIP = "Auto pages — browse the site; a page is added to the project the first time someone comments on it, filed in folders that follow its address.";
+
+/**
+ * The project's Auto pages switch in the top bar (D3): admins flip it for
+ * everyone (⇧A); editors and viewers see its state, read-only. Hidden
+ * until the database has migration 012.
+ */
+function AutoPagesToggle() {
+  const on = useStore((s) => s.autoPages);
+  const available = useStore((s) => Boolean(s.pageIndex?.features.auto));
+  const admin = useStore((s) => s.home?.role === "admin" && !s.viewOnly);
+  if (!available) return null;
+  if (!admin) {
+    return (
+      <Tip label={<span className="block max-w-[260px] whitespace-normal leading-snug">{AUTO_TIP} Set by a project admin.</span>} side="bottom">
+        <span data-testid="auto-pages-state" tabIndex={0} className="flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] text-ink-2 outline-none max-md:hidden">
+          <Wand2 size={13} className="text-ink-3" /> Auto pages: {on ? "on" : "off"}
+        </span>
+      </Tip>
+    );
+  }
+  return (
+    <>
+      {/* phones: the same switch as an icon */}
+      <Tip label={on ? "Auto pages: on" : "Auto pages: off"} kbd="⇧A" side="bottom">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label="Auto pages"
+          onClick={() => void setAutoPages(!on)}
+          className={cn("flex h-8 w-8 shrink-0 items-center justify-center rounded-md md:hidden", on ? "bg-ink text-white" : "text-ink-2 hover:bg-hover")}
+        >
+          <Wand2 size={15} />
+        </button>
+      </Tip>
+      <Tip label={<span className="block max-w-[260px] whitespace-normal leading-snug">{AUTO_TIP}</span>} kbd="⇧A" side="bottom">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={on}
+          aria-label="Auto pages"
+          onClick={() => void setAutoPages(!on)}
+          className="flex h-8 shrink-0 items-center gap-2 rounded-md px-2 text-[12px] font-medium text-ink hover:bg-hover max-md:hidden"
+        >
+          <span aria-hidden className={cn("relative h-[14px] w-[24px] shrink-0 rounded-full transition-colors", on ? "bg-ink" : "bg-line-strong")}>
+            <span className={cn("absolute top-[2px] h-[10px] w-[10px] rounded-full bg-panel shadow-sm transition-[left]", on ? "left-[12px]" : "left-[2px]")} />
+          </span>
+          Auto pages
+        </button>
+      </Tip>
+    </>
   );
 }
 

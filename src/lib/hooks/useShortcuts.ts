@@ -8,6 +8,7 @@ import { frame } from "@/lib/frame/controller";
 import { VIEWPORTS } from "@/lib/types";
 import { cycleTextView } from "@/lib/text-edits/useTextEdits";
 import { copyStepFirst } from "@/lib/text-edits/actions";
+import { setAutoPages } from "@/lib/pages/session";
 
 function isTyping(e: KeyboardEvent): boolean {
   const t = e.target as HTMLElement | null;
@@ -92,6 +93,8 @@ export function useShortcuts() {
         return;
       }
       if (e.shiftKey && k === "s") {
+        // the dialog it opens focuses a field at once: the key's "S" must not land in it
+        e.preventDefault();
         window.dispatchEvent(new CustomEvent("redline:share"));
         return;
       }
@@ -117,15 +120,24 @@ export function useShortcuts() {
         return;
       }
       if (e.shiftKey && k === "p") {
+        // the dialog it opens focuses a field at once: the key's "P" must not land in it
+        e.preventDefault();
         window.dispatchEvent(new CustomEvent("redline:capture-state"));
         return;
       }
       if (e.shiftKey && k === "g") {
+        // the dialog it opens focuses a field at once: the key's "G" must not land in it
+        e.preventDefault();
         window.dispatchEvent(new CustomEvent("redline:figma"));
         return;
       }
       if (e.shiftKey && k === "j") {
         window.dispatchEvent(new CustomEvent("redline:scripts"));
+        return;
+      }
+      // Auto pages on or off for the project — admins only; for anyone else ⇧A is A
+      if (e.shiftKey && k === "a" && st.home?.role === "admin" && st.pageIndex?.features.auto) {
+        void setAutoPages(!st.autoPages);
         return;
       }
 

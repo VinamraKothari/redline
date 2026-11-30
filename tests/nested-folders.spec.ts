@@ -18,7 +18,9 @@ async function mkFolder(page: Page, projectId: string, name: string, parent: str
   return (await res.json()).folder as F;
 }
 
-async function addPage(page: Page, projectId: string, title: string, folder_id: string | null = null, url = FIXTURE) {
+// each page its own address unless one is given (a hash route of the fixture): a project holds one page per address
+let pages = 0;
+async function addPage(page: Page, projectId: string, title: string, folder_id: string | null = null, url = `${FIXTURE}#/page-${++pages}`) {
   const res = await page.request.post("/api/reviews", { data: { project_id: projectId, url, viewport: 1440, title, folder_id } });
   expect(res.ok()).toBeTruthy();
   return (await res.json()).review as { id: string; title: string; folder_id: string | null };

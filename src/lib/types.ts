@@ -90,6 +90,12 @@ export interface Project {
   created_by: string;
   created_at: string;
   updated_at: string;
+  /**
+   * Auto pages (migration 012), switched by an admin for the whole project:
+   * reviewers browse the site and pages are added as they comment. Missing
+   * (before the migration, or an older local row) = off.
+   */
+  auto_pages?: boolean;
 }
 
 /**
@@ -111,6 +117,46 @@ export interface Folder {
   created_by: string | null;
   created_at: string;
   updated_at: string;
+  /**
+   * Set on folders Auto pages files pages into (migration 012): the
+   * lower-cased address section the folder stands for, e.g. `/shop/rings`
+   * (see lib/pages/place.ts). It stays with the folder when it is renamed
+   * or moved, so the next page of that section still lands in it.
+   */
+  auto_key?: string | null;
+}
+
+/** `page_keys` (migration 012): which page of a project owns an address, so it exists only once. */
+export interface PageKeyRow {
+  project_id: string;
+  /** lib/pages/key.ts#pageKey of the address */
+  page_key: string;
+  review_id: string;
+  /** "primary": the page's own address; "alias": an address that redirects to it */
+  kind: "primary" | "alias";
+  created_at: string;
+}
+
+/**
+ * `page_events` (migration 012): what Auto pages did to existing pages on its
+ * own or on request — a saved state turned into a tab (`state.adopt`), made a
+ * tab or a separate page again by someone (`state.attach`, `state.detach`), a
+ * tab saved with ⇧P (`state.create`) or deleted (`state.delete`, with its
+ * counts), a
+ * section's page moved into the folder made for its section (`page.file`),
+ * a page merged into another or that merge undone (`page.merge`,
+ * `page.unmerge`, on both pages' projects) and a merged page deleted for good
+ * from "Merged pages" (`page.purge`) — so every such change can be traced and
+ * undone.
+ */
+export interface PageEvent {
+  id?: number;
+  project_id: string;
+  review_id: string;
+  action: "state.adopt" | "state.attach" | "state.detach" | "state.create" | "state.delete" | "page.file" | "page.merge" | "page.unmerge" | "page.purge";
+  actor_id: string | null;
+  details: Record<string, unknown>;
+  at: string;
 }
 
 /**
@@ -190,6 +236,27 @@ export interface Review {
   thumbnail_at: string | null;
   created_at: string;
   updated_at: string;
+  /*
+   * Migration 012 (Auto pages). All optional: rows from before it, and a
+   * database without it, simply don't have them.
+   */
+  /** "page", or "state": a saved state shown as a tab of `parent_review_id`; null/missing = from before tabs */
+  kind?: "page" | "state" | null;
+  /** the page this saved state belongs to (only with kind "state") */
+  parent_review_id?: string | null;
+  /** added by Auto pages rather than by a person */
+  auto_created?: boolean;
+  /** the folder Auto pages filed it in */
+  auto_folder_id?: string | null;
+  /**
+   * still where Auto pages put it: set only by auto placement, cleared by any
+   * other change of its folder (a person moving it, its folder deleted)
+   */
+  auto_placed?: boolean;
+  /** set when the page was tucked away (merged into another); hidden from the project */
+  archived_at?: string | null;
+  /** the page it was merged into, while archived (see lib/pages/merge.ts) */
+  merged_into?: string | null;
 }
 
 /** Everything needed to put a pin back where it was. */
@@ -360,3 +427,53 @@ export interface TextEdit {
 
 /** What is stored. "Live on the site", "Out of date" and "Not found" are worked out in the frame on load. */
 export type TextEditStatus = "open" | "done";
+
+/**
+ * `page_merges` (migration 012): one merge of a page into another, with the
+ * exact rows it moved, so undo puts back exactly those (lib/pages/merge.ts).
+ */
+export interface PageMerge {
+  id: string;
+  source_id: string;
+  target_id: string;
+  source_project: string;
+  target_project: string;
+  actor_id: string | null;
+  moved: MergeMoved;
+  created_at: string;
+  undone_at: string | null;
+  undone_by?: string | null;
+  /** what undo put back (only once undone) */
+  undone?: MergeUndone | null;
+}
+
+/** What a merge moved from the source onto the target, by id. */
+export interface MergeMoved {
+  /** every moved comment: thread roots and their replies */
+  comments: string[];
+  /** the moved thread roots (a reply added on the target later goes back with its thread) */
+  roots: string[];
+  shapes: string[];
+  text_edits: string[];
+  /** copy edits that stayed on the source: the target already had an edit of the same text block */
+  conflicts: string[];
+  /** saved states (tabs) now on the target, with the project and folder they had */
+  states: { id: string; project_id: string | null; folder_id: string | null }[];
+  /** address claims that now point at the target, with the kind they had */
+  keys: { project_id: string; page_key: string; kind: "primary" | "alias" }[];
+  /** claims of the source in another project than the target's, removed (a cross-project merge) */
+  keys_dropped: { project_id: string; page_key: string; kind: "primary" | "alias" }[];
+  /** claims made for the target: the source's own address, when nobody had claimed it */
+  keys_added: { project_id: string; page_key: string }[];
+  /** people whose read marks of the moved threads were merged into the target's */
+  reads: string[];
+  include_dev: boolean;
+}
+
+/** What an undo moved back from the target onto the source. */
+export interface MergeUndone {
+  comments: string[];
+  shapes: string[];
+  text_edits: string[];
+  states: string[];
+}

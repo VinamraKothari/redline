@@ -3,8 +3,13 @@
 import { useState } from "react";
 import { Check, Copy, Download, FileSpreadsheet, FileText, Image as ImageIcon, Link2, Eye } from "lucide-react";
 import { Button, Dialog, DialogContent } from "@/components/ui/primitives";
-import { useStore, threadRoots } from "@/lib/store";
-import { toJiraCsv, toMarkdown } from "@/lib/export";
+import { isPending, useStore, threadRoots } from "@/lib/store";
+import { ensurePage, quietError } from "@/lib/pages/ensure-client";
+import { canAddPages, tabsPageOf } from "@/lib/pages/session";
+import { toJiraCsv, toMarkdown, type StateExport } from "@/lib/export";
+import { api } from "@/lib/api";
+import type { PublicReview } from "@/lib/review";
+import type { Comment, TextEdit } from "@/lib/types";
 import { renderOnServer, zip } from "@/lib/render-client";
 import { cn } from "@/lib/util";
 
@@ -55,11 +60,48 @@ export function ShareDialog({ open, onOpenChange }: { open: boolean; onOpenChang
   const toast = useStore((s) => s.toast);
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState<string | null>(null);
+  const index = useStore((s) => s.pageIndex);
+  // the page's saved states (tabs): exported with it unless unticked
+  const pageId = tabsPageOf(review);
+  const tabs = (index?.pages ?? []).filter((r) => r.kind === "state" && r.parent_review_id === pageId).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const [withStates, setWithStates] = useState<boolean | null>(null);
+  const includeStates = tabs.length > 0 && (withStates ?? true);
   if (!review) return null;
+  if (isPending(review)) return <AddFirst open={open} onOpenChange={onOpenChange} title={review.title} />;
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const base = `${origin}/r/${review.id}`;
   const roots = threadRoots(comments);
   const safe = review.title.replace(/[^\w.-]+/g, "-").slice(0, 60) || "redline";
+  const onTab = review.kind === "state" && Boolean(review.parent_review_id);
+
+  /**
+   * What the Jira CSV and the Markdown hold: the page and, ticked, each of its
+   * saved states after it (their rows say "<Page> › <State>"). On a tab with
+   * the box unticked, just that tab — still named after its page.
+   */
+  async function parts(): Promise<{ page: PublicReview; comments: Comment[]; textEdits: TextEdit[]; states: StateExport[] }> {
+    const st = useStore.getState();
+    const here = { review: st.review as PublicReview, comments: st.comments, textEdits: st.textEdits };
+    const load = async (id: string): Promise<StateExport> => {
+      if (id === here.review.id) return here;
+      const [data, copy] = await Promise.all([api.loadReview(id), api.textEdits.list(id).catch(() => ({ edits: [] as TextEdit[] }))]);
+      return { review: data.review, comments: data.comments, textEdits: copy.edits };
+    };
+    if (!onTab && !includeStates) return { page: here.review, comments: here.comments, textEdits: here.textEdits, states: [] };
+    const page = await load(pageId!);
+    if (!includeStates) return { page: page.review, comments: [], textEdits: [], states: [here] };
+    const states = await Promise.all(tabs.map((t) => load(t.id)));
+    return { page: page.review, comments: page.comments, textEdits: page.textEdits, states };
+  }
+
+  async function exportMarkdown() {
+    try {
+      const p = await parts();
+      download(`${safe}-feedback.md`, toMarkdown(p.page, p.comments, origin, p.textEdits, p.states), "text/markdown");
+    } catch (e) {
+      toast(`Markdown export failed: ${(e as Error).message}`, "error");
+    }
+  }
 
   /** Full page as PNG — rendered on the server from this exact page state, in numbered sections. */
   async function exportPng() {
@@ -104,14 +146,21 @@ export function ShareDialog({ open, onOpenChange }: { open: boolean; onOpenChang
       } catch (e) {
         toast(`Screenshots couldn't be rendered (${(e as Error).message}) — exporting the CSV without them.`, "error");
       }
-      download(`${safe}-jira.csv`, toJiraCsv(review!, comments, origin, crops, useStore.getState().textEdits), "text/csv;charset=utf-8");
+      const p = await parts();
+      download(`${safe}-jira.csv`, toJiraCsv(p.page, p.comments, origin, crops, p.textEdits, p.states), "text/csv;charset=utf-8");
       const n = Object.keys(crops).length;
       toast(n ? `Jira CSV downloaded with ${n} screenshot${n === 1 ? "" : "s"} attached.` : "Jira CSV downloaded.", "success");
+    } catch (e) {
+      toast(`Jira export failed: ${(e as Error).message}`, "error");
     } finally {
       setBusy(false);
       setPhase(null);
     }
   }
+
+  // the tabs' threads aren't loaded here: the tiles count this tab's, and say the states come too
+  const more = includeStates ? ` + ${tabs.length} saved state${tabs.length === 1 ? "" : "s"}` : "";
+  const nothing = !roots.length && !textEdits.length && !includeStates;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -130,19 +179,25 @@ export function ShareDialog({ open, onOpenChange }: { open: boolean; onOpenChang
           <ExportTile
             Icon={FileSpreadsheet}
             label="Jira CSV"
-            hint={`${roots.length + textEdits.length} issue${roots.length + textEdits.length === 1 ? "" : "s"}`}
-            disabled={(!roots.length && !textEdits.length) || busy}
+            hint={`${roots.length + textEdits.length} issue${roots.length + textEdits.length === 1 ? "" : "s"}${more}`}
+            disabled={nothing || busy}
             onClick={exportJira}
           />
           <ExportTile
             Icon={FileText}
             label="Markdown"
-            hint={textEdits.length ? "Comments & copy changes" : "Pending & resolved"}
-            disabled={!roots.length && !textEdits.length}
-            onClick={() => download(`${safe}-feedback.md`, toMarkdown(review, comments, origin, useStore.getState().textEdits), "text/markdown")}
+            hint={(textEdits.length ? "Comments & copy changes" : "Pending & resolved") + more}
+            disabled={nothing}
+            onClick={() => void exportMarkdown()}
           />
           <ExportTile Icon={ImageIcon} label="PNG" hint={`Full page at ${viewport}px, with markup`} disabled={busy} onClick={exportPng} />
         </div>
+        {tabs.length > 0 && (
+          <label className="mt-2.5 flex items-center gap-2 text-[12px] text-ink-2">
+            <input type="checkbox" checked={includeStates} onChange={(e) => setWithStates(e.target.checked)} className="accent-[var(--ink)]" />
+            Include saved states ({tabs.length}) in the Jira CSV and Markdown
+          </label>
+        )}
         {phase && (
           <div className="mt-3 flex items-center gap-2 rounded-lg bg-blue-soft px-3 py-2 text-[12px] text-blue">
             <span className="h-3 w-3 animate-spin rounded-full border-2 border-blue border-t-transparent" /> {phase}
@@ -156,6 +211,45 @@ export function ShareDialog({ open, onOpenChange }: { open: boolean; onOpenChang
           <span className="text-ink-2">Settings → System → External system import → CSV</span>. Extra columns (Redline URL, Element, Viewport) can
           be mapped to custom fields or skipped.
         </p>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * Share and export on a page Auto pages hasn't added yet: there is no link
+ * to share and nothing to export, so it says so and offers to add the page
+ * (editors), after which the dialog shows its usual contents.
+ */
+function AddFirst({ open, onOpenChange, title }: { open: boolean; onOpenChange: (o: boolean) => void; title: string }) {
+  const [busy, setBusy] = useState(false);
+  const editor = canAddPages();
+  async function add() {
+    setBusy(true);
+    try {
+      await ensurePage();
+    } catch (e) {
+      if (!quietError(e)) useStore.getState().toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent title="Add this page first" description={`“${title}” isn't a page of the project yet, so there is no link to share and nothing to export.`} width={420}>
+        <p className="text-[12.5px] leading-relaxed text-ink-2">
+          {editor ? "Your first comment adds it — or add it now, and share it straight away." : "An editor adds it to the project by commenting on it."}
+        </p>
+        <div className="mt-4 flex justify-end gap-2">
+          <Button variant="secondary" onClick={() => onOpenChange(false)}>
+            Close
+          </Button>
+          {editor && (
+            <Button variant="primary" disabled={busy} onClick={() => void add()}>
+              {busy ? "Adding…" : "Add now"}
+            </Button>
+          )}
+        </div>
       </DialogContent>
     </Dialog>
   );

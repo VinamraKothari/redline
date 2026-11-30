@@ -1,22 +1,25 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Film, ImagePlus, SendHorizontal, Smile, Video, X } from "lucide-react";
 import { Avatar, IconButton, Popover, PopoverContent, PopoverTrigger } from "@/components/ui/primitives";
-import { useStore } from "@/lib/store";
+import { isPending, useStore, type WorkspaceReview } from "@/lib/store";
+import { carriedTaken, carriedTo, registerUnsent } from "@/lib/pages/merge-carry";
 import type { Attachment } from "@/lib/types";
 import { cn, colorFor } from "@/lib/util";
 import { KIND_LABEL, KIND_ORDER, kindOf, rangeForKinds, type ViewportKind } from "@/lib/viewports";
 import { canRecord, clock, startRecording } from "@/lib/recorder";
+import { ensurePage, quietError } from "@/lib/pages/ensure-client";
 
 export const EMOJIS = ["👍", "👎", "❤️", "🔥", "👀", "✅", "❌", "🎉", "😂", "🤔", "💡", "⚠️", "🙏", "💯", "😍", "🚀", "🐛", "✨", "👏", "🤷"];
 
 /**
- * Shrinks an image to ≤1400px on its long edge, uploads it and returns an
- * attachment with a storage URL. If the upload fails the image is kept inline
- * (data URL) so the comment can still be sent.
+ * Shrinks an image to ≤1400px on its long edge, uploads it to `reviewId`'s
+ * attachments and returns an attachment with a storage URL. If the upload
+ * fails the image is kept inline (data URL) so the comment can still be sent
+ * — unless `inline` is false; then nothing is attached.
  */
-export async function fileToAttachment(file: File): Promise<Attachment | null> {
+export async function fileToAttachment(file: File, reviewId: string | undefined, inline = true): Promise<Attachment | null> {
   if (!file.type.startsWith("image/")) return null;
   const url = URL.createObjectURL(file);
   try {
@@ -35,7 +38,6 @@ export async function fileToAttachment(file: File): Promise<Attachment | null> {
     const isPng = file.type === "image/png" && file.size < 600_000;
     const type = isPng ? "image/png" : "image/jpeg";
     const blob = await new Promise<Blob | null>((res) => c.toBlob(res, type, 0.85));
-    const reviewId = useStore.getState().review?.id;
     if (blob && reviewId) {
       try {
         const r = await fetch(`/api/reviews/${reviewId}/attachments`, { method: "POST", headers: { "content-type": type }, body: blob, credentials: "same-origin" });
@@ -47,12 +49,16 @@ export async function fileToAttachment(file: File): Promise<Attachment | null> {
         /* fall back to inline below */
       }
     }
+    if (!inline) return null;
     const data = c.toDataURL(type, 0.85);
     return { id: Math.random().toString(36).slice(2, 10), name: file.name, url: data, w: c.width, h: c.height };
   } finally {
     URL.revokeObjectURL(url);
   }
 }
+
+/** Unsent text of closed composers, by `keepAs` (see the prop). */
+const unsent = new Map<string, string>();
 
 export function Composer({
   placeholder = "Write a comment…",
@@ -66,6 +72,8 @@ export function Composer({
   participants = [],
   withTitle,
   recordTarget,
+  keepAs,
+  attachTo,
 }: {
   placeholder?: string;
   autoFocus?: boolean;
@@ -80,6 +88,14 @@ export function Composer({
   withTitle?: boolean;
   /** enables "Record screen"; a finished clip lands here ("draft" or the thread id) */
   recordTarget?: string;
+  /**
+   * Keep unsent text under this name while the composer is closed (a reply
+   * whose thread closed because the site moved on to another page): it is
+   * back when the composer opens again, for as long as the tab is open.
+   */
+  keepAs?: string;
+  /** the page the comment will be posted to (attachments are uploaded there); default: the page on screen */
+  attachTo?: () => WorkspaceReview | null | undefined;
 }) {
   const viewer = useStore((s) => s.viewer);
   const viewers = useStore((s) => s.viewers);
@@ -87,11 +103,13 @@ export function Composer({
   const recording = useStore((s) => (recordTarget && s.recording?.target === recordTarget ? s.recording : null));
   const uploading = useStore((s) => (recordTarget && s.uploading?.target === recordTarget ? s.uploading : null));
   const pendingRecording = useStore((s) => (recordTarget && s.pendingRecording?.target === recordTarget ? s.pendingRecording : null));
-  const [text, setText] = useState(initial);
+  // what was typed into this box on a page that was merged into this one (lib/pages/merge-carry.ts)
+  const [carried] = useState(() => carriedTo(recordTarget));
+  const [text, setText] = useState(() => carried?.text ?? ((keepAs && unsent.get(keepAs)) || initial));
   // which viewports a new thread applies to — the current one unless widened
   const [kinds, setKinds] = useState<ViewportKind[]>(() => [kindOf(viewport)]);
-  const [title, setTitle] = useState("");
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [title, setTitle] = useState(carried?.title ?? "");
+  const [attachments, setAttachments] = useState<Attachment[]>(carried?.attachments ?? []);
   const [busy, setBusy] = useState(false);
   const [mention, setMention] = useState<{ q: string; at: number } | null>(null);
   const [mIdx, setMIdx] = useState(0);
@@ -99,9 +117,32 @@ export function Composer({
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    if (keepAs) {
+      if (text.trim()) unsent.set(keepAs, text);
+      else unsent.delete(keepAs);
+    }
+  }, [keepAs, text]);
+
+  useEffect(() => {
     onDirty?.(text.trim().length > 0 || attachments.length > 0 || title.trim().length > 0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [text, attachments.length, title]);
+
+  // While it holds something, the box keeps the workspace from leaving on its own when this page is
+  // merged into another, and says what to carry there. A box editing an existing comment holds it too.
+  const boxId = useId();
+  const held = useRef({ text, title, attachments });
+  useEffect(() => {
+    held.current = { text, title, attachments };
+  });
+  useEffect(() => {
+    // only a box that really started with the carried text takes it (and its stored copy)
+    if (carried && recordTarget) carriedTaken(recordTarget);
+    return registerUnsent(boxId, () => {
+      const v = held.current;
+      return v.text.trim() || v.title.trim() || v.attachments.length ? { box: recordTarget ?? "", ...v } : null;
+    });
+  }, [boxId, recordTarget, carried]);
 
   useEffect(() => {
     if (autoFocus) setTimeout(() => ta.current?.focus(), 30);
@@ -165,10 +206,23 @@ export function Composer({
   }
 
   async function addFiles(files: FileList | File[]) {
+    // A page Auto pages hasn't added yet has nowhere to keep files: attaching one adds the page first
+    // (it is markup on it), and a failed upload attaches nothing rather than a copy inside the comment.
+    let page = attachTo?.() ?? useStore.getState().review;
+    const pending = isPending(page);
+    if (page && pending) {
+      try {
+        page = await ensurePage(page);
+      } catch (e) {
+        if (!quietError(e)) useStore.getState().toast((e as Error).message, "error");
+        return;
+      }
+    }
     const list: Attachment[] = [];
     for (const f of Array.from(files).slice(0, 4)) {
-      const a = await fileToAttachment(f);
+      const a = await fileToAttachment(f, page?.id, !pending);
       if (a) list.push(a);
+      else if (pending && f.type.startsWith("image/")) useStore.getState().toast(`${f.name} couldn't be uploaded — try again.`, "error");
     }
     setAttachments((cur) => [...cur, ...list].slice(0, 6));
   }
@@ -190,7 +244,8 @@ export function Composer({
       setText(draft.text);
       setTitle(draft.title);
       setAttachments(draft.attachments);
-      useStore.getState().toast((e as Error).message || "Couldn't send that — try again.", "error");
+      // a plan limit has opened the upgrade dialog already, or the person was asked a question instead
+      if (!quietError(e)) useStore.getState().toast((e as Error).message || "Couldn't send that — try again.", "error");
     } finally {
       setBusy(false);
     }

@@ -87,7 +87,11 @@ export interface AgentThread {
   created_at: string;
   edited_at: string | null;
   link: string;
-  page: { review_id: string; title: string; url: string; mode: Review["mode"]; folder: string | null; link: string };
+  /**
+   * `state_of`: a saved state (a tab of a page, ⇧P) names its page; null for
+   * a page. A state's folder is its page's.
+   */
+  page: { review_id: string; title: string; url: string; mode: Review["mode"]; folder: string | null; link: string; state_of: { review_id: string; title: string } | null };
   viewport: { written_at: number; applies_to: string; range: { min: number; max: number } | null };
   element: { label: string | null; selector: string | null } | null;
   /** where the pin sits: fraction of the element box, and absolute page coordinates */
@@ -112,19 +116,24 @@ function files(origin: string, c: Comment): AgentFile[] {
   }));
 }
 
-function pageOf(origin: string, review: Review, folders: FolderTree): AgentThread["page"] {
+/** The pages of the project by id: a saved state names its page. */
+type Parents = ReadonlyMap<string, Review>;
+
+function pageOf(origin: string, review: Review, folders: FolderTree, parents: Parents): AgentThread["page"] {
+  const parent = review.kind === "state" && review.parent_review_id ? (parents.get(review.parent_review_id) ?? null) : null;
   return {
     review_id: review.id,
     title: review.title,
     url: review.url,
     mode: review.mode,
-    // the full place, top level first: "Shop / Checkout"; null at the project root
-    folder: folderPathLabel(folders, review.folder_id),
+    // the full place, top level first: "Shop / Checkout"; null at the project root — a tab's is its page's
+    folder: folderPathLabel(folders, (parent ?? review).folder_id),
     link: `${origin}/r/${review.id}`,
+    state_of: parent ? { review_id: parent.id, title: parent.title } : null,
   };
 }
 
-export function toAgentThread(origin: string, review: Review, folders: FolderTree, { root, replies }: ThreadBundle): AgentThread {
+export function toAgentThread(origin: string, review: Review, folders: FolderTree, { root, replies }: ThreadBundle, parents: Parents = new Map()): AgentThread {
   const a = root.anchor;
   return {
     id: root.id,
@@ -136,7 +145,7 @@ export function toAgentThread(origin: string, review: Review, folders: FolderTre
     created_at: root.created_at,
     edited_at: root.edited_at,
     link: `${origin}/r/${review.id}?c=${root.id}`,
-    page: pageOf(origin, review, folders),
+    page: pageOf(origin, review, folders, parents),
     viewport: { written_at: root.viewport_width, applies_to: viewportExportLabel(root), range: viewportRange(root) },
     element: a && (a.selector || a.element_label) ? { label: a.element_label ?? null, selector: a.selector } : null,
     position: a ? { fx: a.fx, fy: a.fy, page_x: a.px, page_y: a.py } : null,
@@ -158,7 +167,7 @@ const copyText = (html: string, text: string): AgentCopyText => ({ html, markdow
  * still gets a readable item: the body says what to change, `element` says
  * where; `copy` carries the exact before/after. "done" maps to "resolved".
  */
-export function toAgentCopy(origin: string, review: Review, folders: FolderTree, e: TextEdit): AgentThread {
+export function toAgentCopy(origin: string, review: Review, folders: FolderTree, e: TextEdit, parents: Parents = new Map()): AgentThread {
   const before = copyText(e.before_html, e.before_text);
   const after = copyText(e.after_html, e.after_text);
   return {
@@ -173,7 +182,7 @@ export function toAgentCopy(origin: string, review: Review, folders: FolderTree,
     created_at: e.created_at,
     edited_at: e.updated_at !== e.created_at ? e.updated_at : null,
     link: copyEditLink(origin, review.id, e),
-    page: pageOf(origin, review, folders),
+    page: pageOf(origin, review, folders, parents),
     // copy edits apply at every width; `written_at` is where it was typed
     viewport: { written_at: e.viewport_width, applies_to: "All viewports", range: null },
     element: { label: e.label || null, selector: e.selector },
@@ -187,13 +196,17 @@ export function toAgentCopy(origin: string, review: Review, folders: FolderTree,
   };
 }
 
-/** Every thread and copy edit of the given reviews, oldest first, as the agent sees them. */
-export function agentThreads(origin: string, reviews: { review: Review; comments: Comment[]; textEdits?: TextEdit[] }[], folders: Folder[]): AgentThread[] {
+/**
+ * Every thread and copy edit of the given reviews, oldest first, as the agent
+ * sees them. `pages`: the project's pages, so a saved state can name its page.
+ */
+export function agentThreads(origin: string, reviews: { review: Review; comments: Comment[]; textEdits?: TextEdit[] }[], folders: Folder[], pages: readonly Review[] = []): AgentThread[] {
   const tree = buildTree(folders);
+  const parents: Parents = new Map([...pages, ...reviews.map((r) => r.review)].map((r) => [r.id, r]));
   return reviews
     .flatMap(({ review, comments, textEdits = [] }) => [
-      ...bundle(comments).map((t) => toAgentThread(origin, review, tree, t)),
-      ...textEdits.map((e) => toAgentCopy(origin, review, tree, e)),
+      ...bundle(comments).map((t) => toAgentThread(origin, review, tree, t, parents)),
+      ...textEdits.map((e) => toAgentCopy(origin, review, tree, e, parents)),
     ])
     .sort((x, y) => x.created_at.localeCompare(y.created_at));
 }

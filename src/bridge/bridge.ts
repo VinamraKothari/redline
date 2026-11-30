@@ -14,7 +14,8 @@ import { isFrameAddress, isOwnPath, isProxyMachinery } from "../lib/proxy/own-pa
   const script = document.currentScript as HTMLScriptElement | null;
   const originalUrl = script?.dataset.redlineUrl || "";
   const finalUrl = script?.dataset.redlineFinal || originalUrl;
-  w.__redline = { originalUrl, finalUrl, version: 1 };
+  // version 2: also reports same-document moves (`location`) and title changes (`title`), and has currentUrl()
+  w.__redline = { originalUrl, finalUrl, version: 2 };
 
   const post = (msg: Record<string, unknown>) => {
     try {
@@ -101,16 +102,61 @@ import { isFrameAddress, isOwnPath, isProxyMachinery } from "../lib/proxy/own-pa
       if (touched) pushedAway = true;
       else basePath = location.pathname;
     }
+    reportLocation("push");
     return r;
   };
   history.replaceState = function (this: History, data: unknown, unused: string, url?: string | URL | null) {
     const r = nativeReplace.call(this, data, unused, url);
     // a replace is the page settling on its own address, not a move — unless the reviewer already moved away
     if (!pushedAway) basePath = location.pathname;
+    reportLocation("replace");
     return r;
   };
   /** Where the reviewer has moved to inside this document (a path), or null while it still shows the page it loaded as. */
   const movedTo = (): string | null => (pushedAway && normPath(location.pathname) !== normPath(basePath) ? location.pathname : null);
+
+  /**
+   * The site address the document shows right now. Normally the site's
+   * origin plus the path the page sees (see the replaceState above); a page
+   * at one of Redline's own paths keeps its /api/proxy address, so its own
+   * address is the one it was served for, with whatever hash it has moved to.
+   */
+  const currentUrl = (): string => {
+    try {
+      if (!siteOrigin) return finalUrl;
+      if (location.pathname.startsWith("/api/")) {
+        const u = new URL(finalUrl);
+        u.hash = location.hash;
+        return u.toString();
+      }
+      return siteOrigin + location.pathname + location.search + location.hash;
+    } catch {
+      return finalUrl;
+    }
+  };
+  // Same-document moves for the host (Auto pages follows them to the page
+  // of the new address): routers push and replace several times per click,
+  // so the report waits for the end of the task and is only sent when the
+  // address actually changed. `touched` tells a move the reviewer caused
+  // from the site settling on its own address before anyone did anything.
+  let reportedUrl = currentUrl();
+  let reportTimer = 0;
+  let reportKind = "";
+  const reportLocation = (kind: string) => {
+    reportKind = reportKind === "pop" ? reportKind : kind;
+    if (reportTimer) return;
+    reportTimer = window.setTimeout(() => {
+      reportTimer = 0;
+      const url = currentUrl();
+      const how = reportKind;
+      reportKind = "";
+      if (url === reportedUrl) return;
+      reportedUrl = url;
+      post({ type: "location", url, touched, kind: how });
+    }, 0);
+  };
+  window.addEventListener("popstate", () => reportLocation("pop"));
+  window.addEventListener("hashchange", () => reportLocation("hash"));
 
   /** Absolute site URL for a request, or null if it should be left alone. */
   const siteUrlFor = (raw: string): string | null => {
@@ -281,6 +327,8 @@ import { isFrameAddress, isOwnPath, isProxyMachinery } from "../lib/proxy/own-pa
   // previous behaviour (the host notices the frame left and reloads).
   type NavigateEvent = Event & { destination: { url: string; sameDocument: boolean }; navigationType: string; hashChange: boolean; downloadRequest: string | null; formData: FormData | null };
   const nav = (window as Window & { navigation?: EventTarget }).navigation;
+  // a router built on the Navigation API moves without pushState
+  nav?.addEventListener("currententrychange", () => reportLocation("push"));
   if (nav) {
     nav.addEventListener("navigate", (ev) => {
       const e = ev as NavigateEvent;
@@ -511,6 +559,7 @@ import { isFrameAddress, isOwnPath, isProxyMachinery } from "../lib/proxy/own-pa
     },
     releaseHover: (): void => unlockHover(true),
     movedTo,
+    currentUrl,
   });
   window.addEventListener("message", (e) => {
     if (e.source !== window.parent) return;
@@ -574,4 +623,20 @@ import { isFrameAddress, isOwnPath, isProxyMachinery } from "../lib/proxy/own-pa
     post({ type: "load", title: document.title });
     check();
   });
+
+  // Client-rendered sites rename the document after a route change (often
+  // a moment later); the host names a page it hasn't added yet after it.
+  let reportedTitle = "";
+  const reportTitle = () => {
+    const t = document.title;
+    if (t === reportedTitle) return;
+    reportedTitle = t;
+    post({ type: "title", title: t });
+  };
+  const watchTitle = () => {
+    reportTitle();
+    new MutationObserver(reportTitle).observe(document.head || document.documentElement, { subtree: true, childList: true, characterData: true });
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watchTitle);
+  else watchTitle();
 })();

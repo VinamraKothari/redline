@@ -57,8 +57,10 @@ export function copyEditLink(origin: string, reviewId: string, edit: Pick<TextEd
 /* ─── Jira CSV ───────────────────────────────────────────────────────────── */
 
 /** The Jira summary: the thread's title, or an auto-generated one from the first line. */
-export function jiraSummary(review: PublicReview, root: Comment): string {
-  if (root.title) return root.title;
+export function jiraSummary(review: PublicReview, root: Comment, statePrefix?: string): string {
+  // a saved state's threads always say whose state they are: "[Shop › Cart open] …"
+  if (root.title) return statePrefix ? `[${statePrefix}] ${root.title}` : root.title;
+  if (statePrefix) return jiraSummary({ ...review, title: statePrefix }, root);
   const firstLine = plain(root.body).split("\n")[0].trim() || (root.attachments?.some((a) => a.kind === "video") ? "Screen recording" : root.attachments?.length ? "Image comment" : "Comment");
   return `[${review.title}] ${firstLine.length > 110 ? firstLine.slice(0, 107) + "…" : firstLine}`;
 }
@@ -104,6 +106,13 @@ export function threadOrder(comments: Comment[]): Comment[] {
   return bundle(comments).map((t) => t.root);
 }
 
+/** A saved state (tab) of the exported page, with its markup — exported after the page's own rows. */
+export interface StateExport {
+  review: PublicReview;
+  comments: Comment[];
+  textEdits: TextEdit[];
+}
+
 /**
  * One row per thread in the shape Jira Cloud's CSV importer maps directly:
  * Summary, Description, Issue Type, Priority, Status, Labels (×2), Reporter,
@@ -111,10 +120,12 @@ export function threadOrder(comments: Comment[]): Comment[] {
  * columns you can map to custom fields or skip. Copy edits follow the
  * threads, one row each, labelled `copy-change`.
  */
-export function toJiraCsv(review: PublicReview, comments: Comment[], origin: string, screenshots: Record<string, string> = {}, textEdits: TextEdit[] = []): string {
-  const threads = bundle(comments);
+export function toJiraCsv(review: PublicReview, comments: Comment[], origin: string, screenshots: Record<string, string> = {}, textEdits: TextEdit[] = [], states: StateExport[] = []): string {
+  const parts = [{ review, comments, textEdits, prefix: undefined as string | undefined }, ...states.map((x) => ({ ...x, prefix: `${review.title} › ${x.review.title}` }))];
+  const threads = parts.flatMap((part) => bundle(part.comments).map((t) => ({ ...t, part })));
   const maxReplies = Math.max(0, ...threads.map((t) => t.replies.length));
   const attachmentsOf = ({ root, replies }: ThreadBundle) => {
+    // (screenshots are rendered for the page on screen only)
     const n = threads.findIndex((t) => t.root.id === root.id) + 1;
     const shot = screenshots[root.id];
     return [
@@ -143,7 +154,8 @@ export function toJiraCsv(review: PublicReview, comments: Comment[], origin: str
     "Page URL",
   ];
   const rows = threads.map((t) => {
-    const { root, replies } = t;
+    const { root, replies, part } = t;
+    const review = part.review;
     const link = `${origin}/r/${review.id}?c=${root.id}`;
     const atts = attachmentsOf(t);
     const description = [
@@ -161,7 +173,7 @@ export function toJiraCsv(review: PublicReview, comments: Comment[], origin: str
       .filter((x) => x !== null)
       .join("\n");
     const cells = [
-      jiraSummary(review, root),
+      jiraSummary(review, root, part.prefix),
       description,
       "Task",
       root.anchor?.dev ? { high: "High", medium: "Medium", low: "Low" }[root.anchor.dev.severity] ?? "Medium" : "Medium",
@@ -182,13 +194,15 @@ export function toJiraCsv(review: PublicReview, comments: Comment[], origin: str
     ];
     return cells.map(csvCell).join(",");
   });
-  const copyRows = [...textEdits]
+  const copyRows = parts.flatMap((part) =>
+    [...part.textEdits]
     .sort((a, b) => a.created_at.localeCompare(b.created_at))
     .map((e) => {
+      const review = part.review;
       const link = copyEditLink(origin, review.id, e);
       const description = [handoffText(e, review.title, review.url, { format: "jira", status: STATUS_LABEL[e.status] }), `*Open in Redline:* ${link}`].join("\n");
       const cells = [
-        `Copy change: ${e.label || "text block"}`.slice(0, 250),
+        `${part.prefix ? `[${part.prefix}] ` : ""}Copy change: ${e.label || "text block"}`.slice(0, 250),
         description,
         "Task",
         "Medium",
@@ -205,13 +219,22 @@ export function toJiraCsv(review: PublicReview, comments: Comment[], origin: str
         review.url,
       ];
       return cells.map(csvCell).join(",");
-    });
+    }),
+  );
   return "﻿" + [header.map(csvCell).join(","), ...rows, ...copyRows].join("\r\n");
 }
 
 /* ─── Markdown ───────────────────────────────────────────────────────────── */
 
-export function toMarkdown(review: PublicReview, comments: Comment[], origin: string, textEdits: TextEdit[] = []): string {
+export function toMarkdown(review: PublicReview, comments: Comment[], origin: string, textEdits: TextEdit[] = [], states: StateExport[] = []): string {
+  return [
+    markdownOf(review, comments, origin, textEdits, `# Design feedback — ${review.title}`),
+    // each saved state (tab) of the page after it, as its own part
+    ...states.map((x) => markdownOf(x.review, x.comments, origin, x.textEdits, `# Saved state “${x.review.title}” of ${review.title}`)),
+  ].join("\n");
+}
+
+function markdownOf(review: PublicReview, comments: Comment[], origin: string, textEdits: TextEdit[], heading: string): string {
   const threads = bundle(comments);
   const pending = threads.filter((t) => !t.root.resolved);
   const resolved = threads.filter((t) => t.root.resolved);
@@ -239,7 +262,7 @@ export function toMarkdown(review: PublicReview, comments: Comment[], origin: st
     return out.join("\n");
   };
   return [
-    `# Design feedback — ${review.title}`,
+    heading,
     "",
     `Page: ${review.url}  `,
     `Review: ${origin}/r/${review.id}  `,

@@ -6,6 +6,10 @@ import type { Interval, PlanId } from "./billing/plans";
 import type { PlanSource } from "./billing/entitlements";
 import type { AdminStats, AdminUserDetail, AdminUserList, AuditView, PromoList } from "./admin/types";
 import type { NewPromo, Promo } from "./admin/stripe-promos";
+import type { PagesSupport } from "./db/adapter";
+import type { PageIndex } from "./pages/listing";
+import type { MergedPage, MergePreview } from "./pages/merge";
+import { MERGED_AWAY_EVENT, type MergedAway } from "./pages/merge-carry";
 
 /** Body of a copy-edit save (`api.textEdits.put`). */
 export interface TextEditPut {
@@ -112,6 +116,7 @@ export async function call<T>(url: string, init: RequestInit = {}): Promise<T> {
       // session gone: back to sign-in, then straight back here
       window.location.href = `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
     }
+    if (res.status === 410 && typeof window !== "undefined") followMerge({ ...(data as unknown as Omit<MergedAway, "write">), write: (init.method ?? "GET") !== "GET" });
     if (res.status === 402 && data.upgrade && typeof window !== "undefined") {
       // a plan limit: whichever screen we're on, the upgrade dialog takes it from here
       const detail: PaywallDetail = { plan: data.plan || "pro", feature: data.feature || "", message: data.error || friendly(402), owner: data.owner !== false, ownerName: data.ownerName };
@@ -153,16 +158,43 @@ export const api = {
   loadProject(id: string) {
     return call<{
       project: Project & { role: Role };
+      /** what the database supports (migration 012): the Auto pages switch shows only with `auto` */
+      features: PagesSupport;
+      /** the tabs that were saved states from before tabs, turned into tabs (for the project page's one-time note) */
+      adopted_states: string[];
+      /** every page, saved states (tabs) included — they point at their page with `parent_review_id` */
       reviews: PublicReview[];
       folders: Folder[];
       /** unresolved threads per review id; pages with none are absent */
       counts: Record<string, OpenThreadCount>;
       members: ProjectMember[];
       invites: ProjectInvite[];
+      /** how many pages were merged into others (Merged pages); 0 before migration 012 */
+      merged_count: number;
     }>(`/api/projects/${id}`, { cache: "no-store" });
   },
   renameProject(id: string, name: string) {
     return call<{ project: Project }>(`/api/projects/${id}`, { method: "PATCH", body: JSON.stringify({ name }) });
+  },
+  /** Auto pages on or off for everyone in the project (admins only) */
+  setAutoPages(id: string, on: boolean) {
+    return call<{ project: Project }>(`/api/projects/${id}`, { method: "PATCH", body: JSON.stringify({ auto_pages: on }) });
+  },
+
+  /* page identity (see docs/auto-pages.md) */
+  pages: {
+    /** every page of the project with the key of its address, its folder path and kind, plus claimed addresses and the switch */
+    index(projectId: string) {
+      return call<PageIndex>(`/api/projects/${projectId}/pages`, { cache: "no-store" });
+    },
+    /** the page of `url`, added (and filed in folders that follow its address) when there is none; needs Auto pages on, and `url` on the host of `start` (where the review started) */
+    ensure(projectId: string, body: { url: string; start: string; title?: string; site_name?: string; og_title?: string; h1?: string; viewport?: number }) {
+      return call<{ review: PublicReview; existing: boolean; folders: { id: string; name: string }[] }>(`/api/projects/${projectId}/pages/ensure`, { method: "POST", body: JSON.stringify(body) });
+    },
+    /** `url` (a redirect target, a rewritten address) is another address of page `reviewId` */
+    alias(projectId: string, url: string, reviewId: string) {
+      return call<{ review_id: string; claimed: boolean }>(`/api/projects/${projectId}/pages/alias`, { method: "POST", body: JSON.stringify({ url, review_id: reviewId }) });
+    },
   },
   deleteProject(id: string) {
     return call<{ ok: true }>(`/api/projects/${id}`, { method: "DELETE" });
@@ -209,17 +241,21 @@ export const api = {
   },
 
   /* reviews */
-  createReview(body: { project_id: string; folder_id?: string | null; url?: string; viewport?: number; mode?: "live" | "upload" | "frozen"; html?: string; title?: string }) {
-    return postJson<{ review: PublicReview }>("/api/reviews", body);
+  /** `existing`: the project already had a page for this address, and that page came back untouched */
+  /** `parent_review_id` (frozen): a saved state, a tab of that page */
+  createReview(body: { project_id: string; folder_id?: string | null; url?: string; viewport?: number; mode?: "live" | "upload" | "frozen"; html?: string; title?: string; parent_review_id?: string }) {
+    return postJson<{ review: PublicReview; existing: boolean }>("/api/reviews", body);
   },
   loadReview(id: string) {
     return call<{ review: PublicReview; comments: Comment[]; shapes: Shape[] }>(`/api/reviews/${id}`, { cache: "no-store" });
   },
+  /** `duplicate_of`: after a move to another project, the page that project already had at this address */
   patchReview(id: string, patch: Partial<PublicReview>) {
-    return call<{ review: PublicReview }>(`/api/reviews/${id}`, { method: "PATCH", body: JSON.stringify(patch) });
+    return call<{ review: PublicReview; duplicate_of?: string }>(`/api/reviews/${id}`, { method: "PATCH", body: JSON.stringify(patch) });
   },
-  deleteReview(id: string) {
-    return call<{ ok: true }>(`/api/reviews/${id}`, { method: "DELETE" });
+  /** `states`: a page's saved states (tabs) become separate pages ("keep", the default) or go with it ("delete") */
+  deleteReview(id: string, states?: "keep" | "delete") {
+    return call<{ ok: true; states?: number }>(`/api/reviews/${id}${states ? `?states=${states}` : ""}`, { method: "DELETE" });
   },
 
   listComments(id: string) {
@@ -405,5 +441,37 @@ export const api = {
     setPromoActive(id: string, active: boolean) {
       return call<{ promo: Promo }>(`/api/admin/stripe/coupons/${encodeURIComponent(id)}`, { method: "POST", body: JSON.stringify({ active }) });
     },
+  },
+};
+
+/**
+ * A page the workspace works with was merged into another (the API answers
+ * 410 for it): the workspace takes it from here (components/workspace/
+ * MergeFollow — for the page on screen it goes there at once, or first lets
+ * the person finish what they are writing). Only a workspace hears it (its
+ * address is `/r/<the page on screen, or the last one>`); any other screen
+ * just shows the error.
+ */
+export function followMerge(data: MergedAway) {
+  if (!data.review_id || !window.location.pathname.startsWith("/r/")) return;
+  window.dispatchEvent(new CustomEvent<MergedAway>(MERGED_AWAY_EVENT, { detail: data }));
+}
+
+/* merging pages (see docs/auto-pages.md, "Merge") */
+export const mergeApi = {
+  /** what merging `reviewId` into `into` would move; refusals come back as errors */
+  preview(reviewId: string, into: string) {
+    return call<MergePreview>(`/api/reviews/${reviewId}/merge?into=${encodeURIComponent(into)}`, { cache: "no-store" });
+  },
+  /** `confirm` is needed when the addresses differ */
+  merge(reviewId: string, into: string, opts: { includeDev: boolean; confirm: boolean }) {
+    return call<{ merge: { id: string } }>(`/api/reviews/${reviewId}/merge`, { method: "POST", body: JSON.stringify({ into, include_dev: opts.includeDev, confirm: opts.confirm }) });
+  },
+  undo(mergeId: string) {
+    return call<{ merge: { id: string; source_id: string; target_id: string; undone?: { comments: string[]; shapes: string[]; text_edits: string[]; states: string[] } | null } }>(`/api/merges/${mergeId}/undo`, { method: "POST" });
+  },
+  /** the project's "Merged pages" */
+  list(projectId: string) {
+    return call<{ pages: MergedPage[] }>(`/api/projects/${projectId}/merges`, { cache: "no-store" });
   },
 };

@@ -1,8 +1,8 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import type { DbAdapter } from "./adapter";
+import { MergeConflict, type DbAdapter, type PagesSupport } from "./adapter";
 import { supabaseSecret } from "./index";
 import { SUPABASE_URL } from "@/lib/supabase-config";
-import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, OpenThreadCount, Profile, Project, ProjectInvite, ProjectMember, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
+import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, OpenThreadCount, PageEvent, PageKeyRow, PageMerge, Profile, Project, ProjectInvite, ProjectMember, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
 import { isDevComment } from "@/lib/figma/dev";
 import { FolderWriteError, NESTED_NOT_SET_UP, reparentPlan } from "@/lib/folders";
 
@@ -55,6 +55,52 @@ function writeTextEdits<T>(res: { data: T | null; error: { message: string } | n
   if (res.error) throw new Error(missingTextEdits(res.error.message) ? TEXT_EDITS_NOT_SET_UP : res.error.message);
   return res.data as T;
 }
+
+/**
+ * Something migration 012 adds isn't there yet: one of its tables or columns.
+ * As narrow as `missingFolders`, so a real failure still surfaces.
+ */
+const missing012 = (message: string) =>
+  /(relation|table) ["']?public\.(page_keys|page_events|page_merges)["']?|(page_keys|page_events|page_merges).*schema cache|column .*(auto_key|auto_pages|auto_created|auto_placed|auto_folder_id|archived_at|merged_into|parent_review_id|kind|undone_by).* does not exist|'(auto_key|auto_pages|auto_created|auto_placed|auto_folder_id|archived_at|merged_into|parent_review_id|kind|undone_by)' column .*schema cache/i.test(message);
+/**
+ * What `redline_merge_pages` / `redline_unmerge_pages` (migration 012) said:
+ * a refusal they raise as `redline:merge:<reason>` once both rows are locked
+ * (something changed since the route checked), or the functions not being
+ * there at all (PostgREST's "Could not find the function").
+ */
+function mergeError(error: { message: string; code?: string }): Error {
+  const refused = /redline:merge:([a-z-]+)/.exec(error.message);
+  if (refused) return new MergeConflict(refused[1] as MergeConflict["reason"]);
+  // a write to one of the pages that raced the merge (a copy edit of the same block, a deadlock): nothing happened
+  if (error.code === "23505" || error.code === "40P01") return new MergeConflict("busy");
+  if (/redline_(un)?merge_pages|could not find the function/i.test(error.message) || missing012(error.message)) return new MergeConflict("not-set-up");
+  return new Error(error.message);
+}
+/** A unique or primary key said no: someone else got there first. */
+const duplicate = (error: { code?: string } | null) => error?.code === "23505";
+/**
+ * The new columns of a review, left out of an insert while they hold their
+ * defaults, so creating a page keeps working on a database without
+ * migration 012 (the same way folder_id is left out before 008).
+ */
+function reviewRow(r: Review): Partial<Review> {
+  const row: Partial<Review> = { ...r };
+  for (const k of ["kind", "parent_review_id", "auto_folder_id", "archived_at", "merged_into"] as const) if (row[k] == null) delete row[k];
+  if (!row.auto_created) delete row.auto_created;
+  if (!row.auto_placed) delete row.auto_placed;
+  return row;
+}
+/**
+ * Pages a folder delete is about to move are no longer where Auto pages put
+ * them (`auto_placed`, migration 012 — nothing to clear before it).
+ */
+async function unplace(q: PromiseLike<{ error: { message: string } | null }>) {
+  const { error } = await q;
+  if (error && !missing012(error.message)) throw new Error(error.message);
+}
+/** pagesSupport, once known: true sticks; false is asked again after a minute, so running the migration needs no restart. */
+let support: { value: PagesSupport; at: number } | null = null;
+const PROBE_AGAIN_MS = 60_000;
 
 let client: SupabaseClient | null = null;
 function sb(): SupabaseClient {
@@ -274,14 +320,12 @@ export const supabaseDb: DbAdapter = {
     );
     const ids = memberships.map((m) => m.project_id);
     if (!ids.length) return [];
-    const reviews = must(
-      await sb()
-        .from("reviews")
-        .select("project_id, thumbnail_url, created_at")
-        .in("project_id", ids)
-        .order("created_at", { ascending: false })
-        .returns<{ project_id: string; thumbnail_url: string | null }[]>(),
-    );
+    // saved states and archived pages aren't pages of the project; before migration 012 there are none
+    type Row = { project_id: string; thumbnail_url: string | null; kind?: string | null; archived_at?: string | null };
+    const query = (columns: string) => sb().from("reviews").select(columns).in("project_id", ids).order("created_at", { ascending: false }).returns<Row[]>();
+    let listed = await query("project_id, thumbnail_url, created_at, kind, archived_at");
+    if (listed.error && missing012(listed.error.message)) listed = await query("project_id, thumbnail_url, created_at");
+    const reviews = must(listed).filter((r) => r.kind !== "state" && !r.archived_at);
     const counts = new Map<string, number>();
     const previews = new Map<string, string[]>();
     for (const r of reviews) {
@@ -297,8 +341,13 @@ export const supabaseDb: DbAdapter = {
       .map((m) => ({ ...m.projects, role: m.role, review_count: counts.get(m.project_id) || 0, preview_urls: previews.get(m.project_id) || [] }))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   },
-  async listReviews(projectId) {
-    return must(await sb().from("reviews").select().eq("project_id", projectId).order("created_at", { ascending: false }).returns<Review[]>());
+  async listReviews(projectId, opts) {
+    const query = () => sb().from("reviews").select().eq("project_id", projectId).order("created_at", { ascending: false });
+    // archived pages exist only once migration 012 has run; before it, there is nothing to leave out
+    if (opts?.archived || (support && !support.value.auto)) return must(await query().returns<Review[]>());
+    const res = await query().is("archived_at", null).returns<Review[]>();
+    if (res.error && missing012(res.error.message)) return must(await query().returns<Review[]>());
+    return must(res);
   },
   async memberRole(projectId, userId) {
     const { data } = await sb().from("project_members").select("role").eq("project_id", projectId).eq("user_id", userId).maybeSingle<{ role: Role }>();
@@ -361,13 +410,18 @@ export const supabaseDb: DbAdapter = {
     return data ?? null;
   },
   async createFolder(f) {
-    // a top-level folder doesn't mention parent_id, so creating one keeps working before migration 011
-    const { parent_id, ...row } = f;
+    // a top-level folder doesn't mention parent_id, so creating one keeps working before migration 011; nor does one without an auto key before 012
+    const { parent_id, auto_key, ...row } = f;
     const { data, error } = await sb()
       .from("folders")
-      .insert(parent_id ? f : row)
+      .insert({ ...row, ...(parent_id ? { parent_id } : {}), ...(auto_key ? { auto_key } : {}) })
       .select()
       .single<Folder>();
+    if (error && auto_key && duplicate(error)) {
+      // another request made this section's folder a moment ago: that one is the folder
+      const taken = must(await sb().from("folders").select().eq("project_id", f.project_id).eq("auto_key", auto_key).maybeSingle<Folder>());
+      if (taken) return taken;
+    }
     if (error) throw folderWriteError(error);
     return data;
   },
@@ -394,6 +448,7 @@ export const supabaseDb: DbAdapter = {
     // then each takes its place after the parent's own folders (PostgREST can't add an offset in one go)
     await Promise.all(plan.folders.map(async (c) => must(await sb().from("folders").update({ position: c.position }).eq("id", c.id))));
     // explicit, not only the FK's `on delete set null`, so the pages land in the parent rather than at the root
+    await unplace(sb().from("reviews").update({ auto_placed: false }).eq("folder_id", id));
     must(await sb().from("reviews").update({ folder_id: plan.parent }).eq("folder_id", id));
     must(await sb().from("folders").delete().eq("id", id));
   },
@@ -405,6 +460,7 @@ export const supabaseDb: DbAdapter = {
     for (const ids of slices(scope.pages)) pages += must(await sb().from("reviews").delete().in("id", ids).select("id").returns<{ id: string }[]>()).length;
     // whatever arrived inside after the check was never offered for deletion: it moves up instead
     for (const ids of slices(inside)) {
+      await unplace(sb().from("reviews").update({ auto_placed: false }).in("folder_id", ids));
       must(await sb().from("reviews").update({ folder_id: scope.parent }).in("folder_id", ids));
       const late = await sb().from("folders").update({ parent_id: scope.parent }).in("parent_id", ids).not("id", "in", `(${inside.join(",")})`);
       if (late.error && !missingParent(late.error.message)) throw new Error(late.error.message);
@@ -448,12 +504,139 @@ export const supabaseDb: DbAdapter = {
     return out;
   },
 
+  /* Auto pages — tables and columns from migration 012 */
+  async pagesSupport() {
+    if (support && ((support.value.auto && support.value.states && support.value.merge) || Date.now() - support.at < PROBE_AGAIN_MS)) return support.value;
+    const there = async (q: PromiseLike<{ error: { message: string } | null }>) => {
+      const { error } = await q;
+      if (!error) return true;
+      if (missing012(error.message)) return false;
+      throw new Error(error.message);
+    };
+    const probe = (table: string, columns: string) => there(sb().from(table).select(columns).limit(1));
+    const [keys, folders, projects, reviews, states, events, merges] = await Promise.all([
+      probe("page_keys", "page_key"),
+      probe("folders", "auto_key"),
+      probe("projects", "auto_pages"),
+      probe("reviews", "auto_created, auto_placed, auto_folder_id, archived_at"),
+      probe("reviews", "kind, parent_review_id"),
+      probe("page_events", "id"),
+      probe("page_merges", "id, undone_by"),
+    ]);
+    const auto = keys && folders && projects && reviews;
+    // the merge functions come in the same file as page_merges.undone_by, so the column stands for them
+    support = { value: { auto, states: states && events, merge: auto && states && events && merges }, at: Date.now() };
+    return support.value;
+  },
+  async listPageKeys(projectId) {
+    return must(await sb().from("page_keys").select().eq("project_id", projectId).returns<PageKeyRow[]>());
+  },
+  async getPageKey(projectId, key) {
+    return must(await sb().from("page_keys").select().eq("project_id", projectId).eq("page_key", key).maybeSingle<PageKeyRow>());
+  },
+  async claimPageKey(row) {
+    // the primary key decides: an existing claim is left as it is, and whoever owns the key is read back
+    must(await sb().from("page_keys").upsert(row, { onConflict: "project_id,page_key", ignoreDuplicates: true }));
+    return must(await sb().from("page_keys").select().eq("project_id", row.project_id).eq("page_key", row.page_key).single<PageKeyRow>());
+  },
+  async releasePageKeys(projectId, reviewId, key) {
+    let q = sb().from("page_keys").delete().eq("project_id", projectId).eq("review_id", reviewId);
+    if (key !== undefined) q = q.eq("page_key", key);
+    const { error } = await q;
+    if (error && !missing012(error.message)) throw new Error(error.message);
+  },
+  async setFolderAutoKey(projectId, folderId, autoKey) {
+    const { data, error } = await sb().from("folders").update({ auto_key: autoKey }).eq("id", folderId).eq("project_id", projectId).is("auto_key", null).select().maybeSingle<Folder>();
+    if (error && !duplicate(error)) throw new Error(error.message);
+    if (data) return data;
+    return must(await sb().from("folders").select().eq("project_id", projectId).eq("auto_key", autoKey).maybeSingle<Folder>());
+  },
+  async setReviewParent(id, parent, kind, expect) {
+    let q = sb().from("reviews").update({ parent_review_id: parent, kind }).eq("id", id);
+    if (expect) {
+      q = expect.kind == null ? q.is("kind", null) : q.eq("kind", expect.kind);
+      q = expect.parent === null ? q.is("parent_review_id", null) : q.eq("parent_review_id", expect.parent);
+    }
+    return must(await q.select().maybeSingle<Review>());
+  },
+  async discardEmptyReview(id) {
+    // nobody has been told this page's id yet; still, it only goes with nothing on it
+    const count = async (table: string) => {
+      const { count: n, error } = await sb().from(table).select("review_id", { count: "exact", head: true }).eq("review_id", id);
+      if (error) {
+        if (table === "text_edits" && missingTextEdits(error.message)) return 0;
+        throw new Error(error.message);
+      }
+      return n ?? 0;
+    };
+    const [comments, shapes, edits] = await Promise.all([count("comments"), count("shapes"), count("text_edits")]);
+    const reads = await sb().from("review_reads").select("review_id", { count: "exact", head: true }).eq("review_id", id);
+    if (comments || shapes || edits || (!reads.error && reads.count)) return false;
+    await deleteReviewRows([id]);
+    return true;
+  },
+  async appendPageEvent(e) {
+    must(await sb().from("page_events").insert({ project_id: e.project_id, review_id: e.review_id, action: e.action, actor_id: e.actor_id, details: e.details, at: e.at }));
+  },
+  async mergePages(req) {
+    const { data, error } = await sb().rpc("redline_merge_pages", {
+      p_id: req.id,
+      p_source: req.source,
+      p_target: req.target,
+      p_actor: req.actorId,
+      p_include_dev: req.includeDev,
+      p_source_key: req.sourceKey,
+      p_target_key: req.targetKey,
+    });
+    if (error) throw mergeError(error);
+    return data as PageMerge;
+  },
+  async unmergePages(mergeId, actorId) {
+    const { data, error } = await sb().rpc("redline_unmerge_pages", { p_merge: mergeId, p_actor: actorId });
+    if (error) throw mergeError(error);
+    return data as PageMerge;
+  },
+  async getMerge(id) {
+    const { data, error } = await sb().from("page_merges").select().eq("id", id).maybeSingle<PageMerge>();
+    if (error) {
+      if (missing012(error.message)) return null;
+      throw new Error(error.message);
+    }
+    return data ?? null;
+  },
+  async countMergedPages(projectId) {
+    const { count, error } = await sb().from("reviews").select("id", { count: "exact", head: true }).eq("project_id", projectId).not("archived_at", "is", null);
+    if (error) {
+      if (missing012(error.message)) return 0;
+      throw new Error(error.message);
+    }
+    return count ?? 0;
+  },
+  async listMerges(projectId) {
+    const { data, error } = await sb().from("page_merges").select().eq("source_project", projectId).is("undone_at", null).order("created_at", { ascending: false }).returns<PageMerge[]>();
+    if (error) {
+      if (missing012(error.message)) return [];
+      throw new Error(error.message);
+    }
+    return data ?? [];
+  },
+  async listPageEvents(projectId, reviewIds) {
+    if (reviewIds && !reviewIds.length) return [];
+    const out: PageEvent[] = [];
+    for (const ids of reviewIds ? slices(reviewIds) : [null]) {
+      let q = sb().from("page_events").select().eq("project_id", projectId);
+      if (ids) q = q.in("review_id", ids);
+      out.push(...must(await q.order("at").returns<PageEvent[]>()));
+    }
+    return out.sort((a, b) => a.at.localeCompare(b.at));
+  },
+
   async createReview(r) {
-    return must(await sb().from("reviews").insert(r).select().single<Review>());
+    return must(await sb().from("reviews").insert(reviewRow(r)).select().single<Review>());
   },
   async getReview(id) {
-    const { data } = await sb().from("reviews").select().eq("id", id).maybeSingle<Review>();
-    return data ?? null;
+    // a failed read is an error, not "no such page": callers act on null (a stale address claim is dropped)
+    return must(await sb().from("reviews").select().eq("id", id).maybeSingle<Review>()) ?? null;
   },
   async updateReview(id, patch) {
     const { data } = await sb()

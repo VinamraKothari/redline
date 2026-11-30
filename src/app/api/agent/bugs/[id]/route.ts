@@ -23,15 +23,15 @@ export const GET = guarded(async (req: NextRequest, ctx: RouteContext<"/api/agen
     const edit = await d.getTextEdit(id);
     if (!edit) throw missing;
     const review = await d.getReview(edit.review_id);
-    if (!review || review.project_id !== projectId) throw missing;
-    const thread = agentThreads(requestOrigin(req), [{ review, comments: [], textEdits: [edit] }], await d.listFolders(projectId))[0];
+    if (!review || review.project_id !== projectId || review.archived_at) throw missing;
+    const thread = agentThreads(requestOrigin(req), [{ review, comments: [], textEdits: [edit] }], await d.listFolders(projectId), await d.listReviews(projectId))[0];
     return Response.json({ thread }, { headers: NO_STORE });
   }
   const review = await d.getReview(comment.review_id);
-  if (!review || review.project_id !== projectId) throw missing;
+  if (!review || review.project_id !== projectId || review.archived_at) throw missing;
   const rootId = comment.parent_id || comment.id;
-  const [comments, folders] = await Promise.all([d.listComments(review.id), d.listFolders(projectId)]);
-  const thread = agentThreads(requestOrigin(req), [{ review, comments }], folders).find((t) => t.id === rootId);
+  const [comments, folders, pages] = await Promise.all([d.listComments(review.id), d.listFolders(projectId), d.listReviews(projectId)]);
+  const thread = agentThreads(requestOrigin(req), [{ review, comments }], folders, pages).find((t) => t.id === rootId);
   if (!thread) throw missing;
   return Response.json({ thread }, { headers: NO_STORE });
 });

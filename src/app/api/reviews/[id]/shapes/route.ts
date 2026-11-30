@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { db } from "@/lib/db";
 import { guarded, reviewAccess, syncProfile } from "@/lib/auth/server";
 import type { Shape } from "@/lib/types";
+import { SHAPE_MOVED } from "@/lib/pages/merge-plan";
 
 export const runtime = "nodejs";
 
@@ -23,6 +24,9 @@ export const PUT = guarded(async (req: NextRequest, ctx: RouteContext<"/api/revi
   const json = JSON.stringify(s.data);
   if (json.length > 200_000) return Response.json({ error: "That stroke is too large." }, { status: 413 });
   const existing = await d.getShape(s.id);
+  // A drawing belongs to the page it is on. One that moved (a merge, its undo) is never pulled back by a
+  // workspace that still shows it on its old page: that workspace reloads instead.
+  if (existing && existing.review_id !== id) return Response.json({ error: SHAPE_MOVED, moved: true }, { status: 409 });
   if (existing && existing.author_id !== user.id && role !== "admin") {
     return Response.json({ error: "You can only change your own drawings." }, { status: 403 });
   }

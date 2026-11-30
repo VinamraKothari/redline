@@ -173,3 +173,24 @@ test("lists copy edits as kind \"copy\" with before and after in every form", as
   expect((await (await request.get("/api/agent/bugs/agcopy001", { headers: auth })).json()).thread.kind).toBe("copy");
   expect((await request.get("/api/agent/bugs/agcopy002", { headers: auth })).status()).toBe(404);
 });
+
+test("a saved state's items say whose tab they are (state_of) and carry its page's folder", async ({ request }) => {
+  // seeded here and removed again, so the lists above stay as they are
+  const store = JSON.parse(await fs.readFile(FILE, "utf8"));
+  store.reviews.agstate01 = { ...review("agstate01", PROJECT), title: "Cart open", mode: "frozen", kind: "state", parent_review_id: "agpage001", url: "https://example.test/agpage001" };
+  store.comments.agthread4 = comment("agthread4", "agstate01", { body: "The drawer covers the total" });
+  await fs.writeFile(FILE, JSON.stringify(store, null, 1), "utf8");
+  try {
+    const one = await (await request.get("/api/agent/bugs/agthread4", { headers: auth })).json();
+    expect(one.thread.page).toMatchObject({ review_id: "agstate01", folder: "Shop / Checkout", state_of: { review_id: "agpage001", title: "Page agpage001" } });
+    const list = await (await request.get("/api/agent/bugs", { headers: auth })).json();
+    const items = list.threads as { id: string; page: { state_of: unknown } }[];
+    expect(items.find((t) => t.id === "agthread4")!.page.state_of).toEqual({ review_id: "agpage001", title: "Page agpage001" });
+    expect(items.find((t) => t.id === "agthread1")!.page.state_of).toBeNull();
+  } finally {
+    const after = JSON.parse(await fs.readFile(FILE, "utf8"));
+    delete after.reviews.agstate01;
+    delete after.comments.agthread4;
+    await fs.writeFile(FILE, JSON.stringify(after, null, 1), "utf8");
+  }
+});

@@ -154,8 +154,28 @@ export async function assertCanCreateProject(userId: string): Promise<void> {
 export async function assertCanAddPage(projectId: string, mode: "live" | "upload" | "frozen", callerId: string): Promise<void> {
   const o = await planForProject(projectId);
   if (mode === "frozen" && !o.plan.limits.frozenVersions) await missingFeature(o, callerId, "frozenVersions", "Frozen versions", "frozen versions", "frozenVersions");
-  const pages = (await (await db()).listReviews(projectId)).length;
+  // saved states (tabs) are part of their page (merged, archived pages aren't listed): neither takes up room
+  const pages = (await (await db()).listReviews(projectId)).filter((r) => r.kind !== "state").length;
   if (pages >= o.plan.limits.pagesPerProject) await tooMany(o, callerId, "pagesPerProject", pages, "page", " per project", "pages");
+}
+
+/**
+ * Bringing a merged page back ("Undo merge") needs room like adding a page —
+ * otherwise merge, add, undo would grow a project past its plan. Nothing is
+ * lost meanwhile: the page waits in Merged pages.
+ */
+export async function assertCanRestorePage(projectId: string, title: string, callerId: string): Promise<void> {
+  const o = await planForProject(projectId);
+  const limit = o.plan.limits.pagesPerProject;
+  const pages = (await (await db()).listReviews(projectId)).filter((r) => r.kind !== "state").length;
+  if (pages < limit) return;
+  const next = planThatLifts("pagesPerProject", pages + 1);
+  throw new PaywallError(
+    `The ${o.plan.name} plan includes ${plural(limit, "page")} per project. Delete or merge a page, or upgrade to ${PLAN_BY_ID[next].name}, to bring “${title}” back.`,
+    next,
+    "pages",
+    await ownership(o.ownerId, callerId),
+  );
 }
 
 /** Freezing a page in place is the same feature as saving a frozen copy. */

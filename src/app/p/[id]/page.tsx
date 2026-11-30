@@ -13,14 +13,17 @@ export async function generateMetadata({ params }: PageProps<"/p/[id]">): Promis
   return { title: p ? `${p.name} — Redline` : "Redline", robots: { index: false, follow: false } };
 }
 
-export default async function ProjectPage({ params }: PageProps<"/p/[id]">) {
+export default async function ProjectPage({ params, searchParams }: PageProps<"/p/[id]">) {
   const { id } = await params;
+  // ?merge=<page>: open the merge dialog for that page (links from the workspace)
+  // ?merged=elsewhere|gone: a link to a merged page whose comments can't be followed from here
+  const { merge, merged } = await searchParams;
   const user = await currentUser();
-  if (!user) redirect(`/login?next=${encodeURIComponent(`/p/${id}`)}`);
+  if (!user) redirect(`/login?next=${encodeURIComponent(`/p/${id}${typeof merge === "string" ? `?merge=${encodeURIComponent(merge)}` : ""}`)}`);
   const d = await db();
   const project = await d.getProject(id);
   if (!project) notFound();
   const role = await projectRole(id, user);
   if (!role) return <NoAccess kind="project" email={user.email} />;
-  return <ProjectHome id={id} />;
+  return <ProjectHome id={id} mergeId={typeof merge === "string" ? merge : undefined} mergedNote={merged === "elsewhere" || merged === "gone" ? merged : undefined} />;
 }

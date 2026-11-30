@@ -3,6 +3,8 @@ import { db } from "@/lib/db";
 import { guarded, projectAccess } from "@/lib/auth/server";
 import { INSIDE_ITSELF, buildTree, deletionLevels, folderInProject, folderName, folderPath, folderRefusal, moveRefusal, nextPosition, subtreeIds } from "@/lib/folders";
 import type { DbAdapter } from "@/lib/db/adapter";
+import { isState } from "@/lib/pages/kind";
+import { detachState } from "@/lib/pages/states";
 import type { Folder, Review, Role } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -24,14 +26,20 @@ function deepDeleteRefusal(role: Role, userId: string, pages: Review[]): string 
   return pages.every((p) => p.created_by_id === userId) ? null : DEEP_DELETE_REFUSED;
 }
 
-/** The folder, its tree, and every page in it or in its subfolders. */
+/**
+ * The folder, its tree, and every page in it or in its subfolders. A saved
+ * state shows on its page's card, wherever its own folder_id points, so it
+ * is neither counted nor deleted with a folder: "Delete everything inside"
+ * moves it up like anything else it wasn't asked about.
+ */
 async function subtree(d: DbAdapter, projectId: string, fid: string) {
   const [folders, reviews] = await Promise.all([d.listFolders(projectId), d.listReviews(projectId)]);
   const tree = buildTree(folders);
   const folder = tree.byId.get(fid);
   if (!folder) return null;
   const inside = new Set(subtreeIds(tree, fid));
-  return { tree, folder, inside, pages: reviews.filter((r) => r.folder_id && inside.has(r.folder_id)) };
+  const ids = new Set(reviews.map((r) => r.id));
+  return { tree, folder, inside, pages: reviews.filter((r) => r.folder_id && inside.has(r.folder_id) && !(isState(r) && ids.has(r.parent_review_id!))) };
 }
 
 /**
@@ -124,6 +132,10 @@ export const DELETE = guarded(async (req: NextRequest, ctx: RouteContext<"/api/p
   if (!sub) return notFound();
   const refusal = deepDeleteRefusal(role, user.id, sub.pages);
   if (refusal) return Response.json({ error: refusal }, { status: 403 });
+  // A page's saved states are never deleted with it (as when the page is deleted on its own and its
+  // tabs are kept): each becomes a separate page first, where it is, with everything on it.
+  const going = new Set(sub.pages.map((p) => p.id));
+  for (const r of await d.listReviews(id)) if (r.kind === "state" && r.parent_review_id && going.has(r.parent_review_id)) await detachState(d, r, user.id, "its page was deleted with its folder");
   // only what was just checked goes; a page or folder that turns up inside meanwhile moves up instead
   const removed = await d.deleteFolderTree({ levels: deletionLevels(sub.tree, fid), pages: sub.pages.map((p) => p.id), parent: sub.tree.parentOf.get(fid) ?? null });
   await d.updateProject(id, {});

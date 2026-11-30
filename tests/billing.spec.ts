@@ -21,6 +21,9 @@ async function goFree(page: Page) {
   expect(status.subscription).not.toHaveProperty("stripe_customer_id");
 }
 
+/** Another fixture page: a project holds one page per address, so each new page needs its own. */
+const at = (file: string) => FIXTURE.replace(/site\.html$/, file);
+
 const PAGES_MESSAGE = "The Free plan includes 3 pages per project. Upgrade to Pro for unlimited pages.";
 
 test("Free plan: limits open the upgrade dialog, the fake checkout upgrades to Pro, limits lift", async ({ page, browser }) => {
@@ -34,13 +37,16 @@ test("Free plan: limits open the upgrade dialog, the fake checkout upgrades to P
   await page.waitForURL(/\/p\/[a-z0-9]+/);
   const pid = page.url().match(/\/p\/([a-z0-9]+)/)![1];
 
-  // three pages fit, the fourth is met by the paywall
-  for (let i = 0; i < 3; i++) {
-    const res = await page.request.post("/api/reviews", { data: { project_id: pid, url: FIXTURE, viewport: 1024 } });
+  // three pages fit, the fourth is met by the paywall (the newest, site.html, is the one opened below)
+  for (const file of ["tiny.html", "hover.html", "site.html"]) {
+    const res = await page.request.post("/api/reviews", { data: { project_id: pid, url: at(file), viewport: 1024 } });
     expect(res.ok()).toBeTruthy();
   }
+  // an address the project already has is no new page: it opens, plan or not
+  const again = await page.request.post("/api/reviews", { data: { project_id: pid, url: FIXTURE, viewport: 1024 } });
+  expect((await again.json()).existing).toBe(true);
   await page.goto(`/p/${pid}`);
-  await page.getByPlaceholder(/paste a URL/i).fill(FIXTURE);
+  await page.getByPlaceholder(/paste a URL/i).fill(at("pricing.html"));
   await page.getByRole("button", { name: "Review" }).click();
   const dialog = page.getByRole("dialog", { name: "Upgrade to Pro" });
   await expect(dialog).toBeVisible();
@@ -51,7 +57,7 @@ test("Free plan: limits open the upgrade dialog, the fake checkout upgrades to P
   await expect(dialog).toBeHidden();
 
   // the API answers 402 with what the client needs to act on it
-  const fourth = await page.request.post("/api/reviews", { data: { project_id: pid, url: FIXTURE, viewport: 1024 } });
+  const fourth = await page.request.post("/api/reviews", { data: { project_id: pid, url: at("pricing.html"), viewport: 1024 } });
   expect(fourth.status()).toBe(402);
   expect(await fourth.json()).toMatchObject({ error: PAGES_MESSAGE, upgrade: true, plan: "pro", feature: "pages", owner: true });
 
@@ -106,11 +112,11 @@ test("Free plan: limits open the upgrade dialog, the fake checkout upgrades to P
   const nia = await niaCtx.newPage();
   await signIn(nia, `Nia ${RUN}`);
   expect((await (await nia.request.get("/api/billing/status")).json()).plan).toBe("team");
-  const asMember = await nia.request.post("/api/reviews", { data: { project_id: pid, url: FIXTURE, viewport: 1024 } });
+  const asMember = await nia.request.post("/api/reviews", { data: { project_id: pid, url: at("locale.html"), viewport: 1024 } });
   expect(asMember.status()).toBe(402);
   expect(await asMember.json()).toMatchObject({ upgrade: true, owner: false, ownerName: fred.name });
   await nia.goto(`/p/${pid}`);
-  await nia.getByPlaceholder(/paste a URL/i).fill(FIXTURE);
+  await nia.getByPlaceholder(/paste a URL/i).fill(at("locale.html"));
   await nia.getByRole("button", { name: "Review" }).click();
   const memberDialog = nia.getByRole("dialog", { name: "This project's plan doesn't include that" });
   await expect(memberDialog).toContainText(`This project belongs to ${fred.name}. The Free plan includes 3 pages per project.`);
@@ -145,7 +151,7 @@ test("Free plan: limits open the upgrade dialog, the fake checkout upgrades to P
   // the limits are gone
   const secondNow = await page.request.post("/api/projects", { data: { name: "Second project" } });
   expect(secondNow.ok()).toBeTruthy();
-  const fourthNow = await page.request.post("/api/reviews", { data: { project_id: pid, url: FIXTURE, viewport: 1024 } });
+  const fourthNow = await page.request.post("/api/reviews", { data: { project_id: pid, url: at("pricing.html"), viewport: 1024 } });
   expect(fourthNow.ok()).toBeTruthy();
   const recNow = await page.request.post(`/api/reviews/${review.id}/recordings`, { data: { type: "video/webm", size: 1000 } });
   expect(recNow.ok()).toBeTruthy();

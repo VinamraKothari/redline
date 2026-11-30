@@ -5,6 +5,7 @@ import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from "@/lib/supabase-config";
 import { ROLE_RANK, type Profile, type Review, type Role } from "@/lib/types";
 import { colorFor } from "@/lib/util";
 import { isFolderWriteError } from "@/lib/folders";
+import { mergedDestination } from "@/lib/pages/merged";
 
 /**
  * Server-side identity. The browser signs in with Google through Supabase
@@ -137,14 +138,30 @@ export function atLeast(role: Role | null, min: Role): boolean {
   return role !== null && ROLE_RANK[role] >= ROLE_RANK[min];
 }
 
-/** Loads a review and the caller's role in its project; 404 when invisible. */
-export async function reviewAccess(reviewId: string, min: Role = "view"): Promise<{ user: SessionUser; review: Review; role: Role }> {
+/**
+ * Loads a review and the caller's role in its project; 404 when invisible.
+ * A page that was merged into another answers 410 with `merged_into` (where
+ * its comments are now), so a workspace still open on it can follow; only
+ * what "Merged pages" does with it (`archived: true`) gets the page itself.
+ */
+export async function reviewAccess(reviewId: string, min: Role = "view", opts?: { archived?: boolean }): Promise<{ user: SessionUser; review: Review; role: Role }> {
   const user = await requireUser();
   const d = await db();
   const review = await d.getReview(reviewId);
   if (!review || !review.project_id) throw new HttpError(404, "This review doesn't exist or you don't have access to it.");
   const role = await projectRole(review.project_id, user);
   if (!role) throw new HttpError(404, "This review doesn't exist or you don't have access to it.");
+  if (review.archived_at && !opts?.archived) {
+    // where it went — named only to someone who can open that page (see lib/pages/merged.ts)
+    const dest = await mergedDestination(d, review, user.id);
+    throw new HttpError(410, "This page was merged into another page.", {
+      review_id: review.id,
+      project_id: review.project_id,
+      merged: dest.to,
+      merged_into: dest.to === "page" ? dest.id : null,
+      merged_title: dest.to === "page" ? dest.title : null,
+    });
+  }
   if (!atLeast(role, min)) throw new HttpError(403, min === "admin" ? "Only project admins can do that." : "You have view-only access to this project.");
   return { user, review, role };
 }

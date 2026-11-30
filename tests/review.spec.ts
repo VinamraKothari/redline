@@ -85,7 +85,8 @@ test("projects: invite by e-mail with a role, viewers can't edit, non-members ca
   await page.keyboard.press("Escape");
 
   // page management: rename from the tile menu, move to another project
-  await page.getByRole("button", { name: "Options for Acme — Fixture page" }).click();
+  // the page is named after the site the way Auto pages names pages: "Acme — Fixture page" → "Acme"
+  await page.getByRole("button", { name: "Options for Acme", exact: true }).click();
   await page.getByRole("menuitem", { name: "Rename" }).click();
   await page.getByLabel("Page name").fill("Homepage v2");
   await page.keyboard.press("Enter");
@@ -121,8 +122,8 @@ test("creates a review, proxies the page, neutralises frame busting, captures a 
   expect(thumb.headers()["content-type"]).toContain("image/jpeg");
   // We're still on our own origin (frame-buster did not escape)
   expect(page.url()).toMatch(/\/r\//);
-  // Title picked up from the page
-  await expect(page.locator("header").getByText("Acme — Fixture page")).toBeVisible();
+  // Title picked up from the page, cleaned like Auto pages cleans it ("Acme — Fixture page" → its first part)
+  await expect(page.getByRole("button", { name: "Pages in this project" })).toHaveText("Acme");
   // Stylesheet was proxied and applied (card border from fixture css)
   const shadow = await frame.locator(".card").first().evaluate((el) => getComputedStyle(el).boxShadow);
   expect(shadow).not.toBe("none");
@@ -224,8 +225,11 @@ test("draw: pen stroke persists and survives reload", async ({ page }) => {
   await page.mouse.down();
   await page.mouse.move(a.x + 100, a.y + 50, { steps: 8 });
   await page.mouse.move(a.x + 200, a.y + 20, { steps: 8 });
+  // the stroke shows at once; reload only once the server has it
+  const saved = page.waitForResponse((r) => r.url().includes("/shapes") && r.request().method() === "PUT");
   await page.mouse.up();
   await expect(page.locator("[data-redline-draw-svg] path")).toHaveCount(1);
+  expect((await saved).ok()).toBeTruthy();
   await page.reload();
   await expect(page.locator("[data-redline-draw-svg] path")).toHaveCount(1, { timeout: 15000 });
 });
@@ -326,7 +330,7 @@ test("lock hover (H): CSS and JS hover menus stay open while the pointer is else
   await expect(frame.locator("#js-panel")).toBeHidden();
 });
 
-test("save state as a new page: a locked hover menu stays open for everyone on the new frozen page", async ({ page }) => {
+test("save state as a tab: a locked hover menu stays open for everyone on the new frozen tab", async ({ page }) => {
   const frame = await createReview(page, FIXTURE.replace(/site\.html$/, "hover.html"));
   await page.keyboard.press("v");
   const t = await pointIn(page, "#css-trigger", 0.5, 0.5);
@@ -338,20 +342,25 @@ test("save state as a new page: a locked hover menu stays open for everyone on t
   await expect(frame.locator("#css-panel")).toBeVisible();
   const sourceUrl = page.url();
   await page.keyboard.press("Shift+P");
-  await expect(page.getByText("Save this state as a new page")).toBeVisible();
-  await page.getByLabel("State page name").fill("Hover fixture — menu open");
-  await page.getByRole("button", { name: /Save as new page/ }).click();
+  await expect(page.getByText("Save this state as a tab", { exact: true })).toBeVisible();
+  await page.getByLabel("State name").fill("Hover fixture — menu open");
+  await page.getByRole("button", { name: "Save as a tab" }).click();
   await page.waitForURL((u) => /\/r\/[a-z0-9]+/.test(u.toString()) && u.toString() !== sourceUrl);
   const frozen = page.frameLocator('iframe[title="Page under review"]');
   await expect(frozen.locator("#css-panel")).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText("Frozen", { exact: true })).toBeVisible();
+  // a tab is labelled as a saved state, not as the page frozen
+  await expect(page.getByTestId("state-chip")).toHaveText("Saved state");
+  await expect(page.getByText("Frozen", { exact: true })).toHaveCount(0);
   const id = page.url().match(/\/r\/([a-z0-9]+)/)![1];
   const r = (await (await page.request.get(`/api/reviews/${id}`)).json()).review;
   expect(r.mode).toBe("frozen");
   expect(r.title).toBe("Hover fixture — menu open");
-  // the page switcher lists both pages of the project
+  expect(r.kind).toBe("state");
+  // a tab of the page, in the strip under the top bar — the page switcher lists the page only
+  await expect(page.getByRole("tab", { name: /^Hover fixture — menu open/ })).toHaveAttribute("aria-selected", "true");
   await page.getByRole("button", { name: "Pages in this project" }).click();
-  await expect(page.locator('[role="menuitem"][href^="/r/"]')).toHaveCount(2);
+  await expect(page.locator('[role="menuitem"][href^="/r/"]')).toHaveCount(1);
+  await expect(page.getByRole("menuitem", { name: /Hover fixture — menu open/ })).toHaveCount(0);
 });
 
 test("exports: PNG sections and a Jira CSV with a rendered screenshot per comment", async ({ page }) => {

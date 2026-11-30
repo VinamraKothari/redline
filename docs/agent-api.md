@@ -32,7 +32,10 @@ bash scripts/bugs.sh <thread id>  # one thread (a reply's id works too) or one c
 Send `Authorization: Bearer <token>`. 401 = bad token; 404 = API off, or not in the project.
 Each thread has its text, status, kind (`comment` / `figma-diff` / `copy`),
 page (its `folder` is the full folder path, top level first, e.g.
-`"Shop / Checkout"`; `null` at the project root), element label and
+`"Shop / Checkout"`; `null` at the project root; `state_of` is
+`{ review_id, title }` of the page a saved state — a tab, see
+[auto-pages.md](auto-pages.md#tabs) — belongs to, else `null`, and a tab's
+`folder` is its page's), element label and
 selector, viewport band, pin position and region,
 Figma details, attachment URLs and replies — see `AgentThread` in
 `src/lib/agent.ts`.

@@ -4,6 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getStroke } from "perfect-freehand";
 import { useStore } from "@/lib/store";
 import { api } from "@/lib/api";
+import { ensurePage, quietError } from "@/lib/pages/ensure-client";
+import { pageInFrame, stillOn } from "@/lib/pages/session";
+import { SHAPE_MOVED } from "@/lib/pages/merge-plan";
 import type { Shape, ShapeStyle } from "@/lib/types";
 import { newId, cn } from "@/lib/util";
 import { PageLayer } from "./PageLayer";
@@ -162,17 +165,52 @@ export function DrawLayer({ geom }: { geom: StageGeom }) {
   const drawing = mode === "draw" && !viewOnly;
   const visible = shapes.filter((s) => s.viewport_width === viewport && (showOthers || s.author_id === viewer.user_id));
 
+  /**
+   * Save a shape to the page it was drawn on — a page Auto pages hasn't
+   * added yet is added first; if that fails, the shape goes again (nothing
+   * was saved) and the toast says why.
+   */
+  /** the latest persist, for a save that waits on a question (see persist) */
+  const persistRef = useRef<((s: Shape) => Promise<void>) | null>(null);
   const persist = useCallback(
     async (s: Shape) => {
-      if (!review) return;
+      const target = useStore.getState().review;
+      if (!target) return;
+      // a shape belongs to the page it was drawn on (bound at pointer-down): never saved to another one
+      if (!stillOn(s.review_id)) {
+        remove(s.id);
+        toast("The page changed before the drawing was saved, so it wasn't kept.", "error");
+        return;
+      }
+      let page: { id: string };
       try {
-        await api.putShape(review.id, s);
+        // asked first (a sign-in screen): the drawing waits on screen and is saved once the answer is yes
+        page = await ensurePage(target, { retry: () => void persistRef.current?.(s) });
+      } catch (e) {
+        if ((e as Error).name === "AskedFirst") return;
+        remove(s.id);
+        if (!quietError(e)) toast((e as Error).message, "error");
+        return;
+      }
+      try {
+        await api.putShape(page.id, { ...s, review_id: page.id });
       } catch (e) {
         toast((e as Error).message, "error");
+        // It was merged onto another page (or back): it isn't this page's any more. Its drawings are what
+        // the server says — taken only while that page is still the one on screen.
+        if ((e as Error).message === SHAPE_MOVED) {
+          remove(s.id);
+          api.listShapes(page.id).then(({ shapes }) => {
+            if (useStore.getState().review?.id === page.id) useStore.getState().set({ shapes });
+          }, () => {});
+        }
       }
     },
-    [review, toast],
+    [remove, toast],
   );
+  useEffect(() => {
+    persistRef.current = persist;
+  }, [persist]);
 
   const commit = useCallback(
     (op: Op, record = true) => {
@@ -192,6 +230,27 @@ export function DrawLayer({ geom }: { geom: StageGeom }) {
       }
     },
     [upsert, remove, persist],
+  );
+
+  // The page on screen changed (the site moved on): a stroke in progress belongs to the page it was
+  // started on and is dropped; undo and redo steps were the previous page's.
+  const liveRef = useRef<Shape | null>(null);
+  useEffect(() => {
+    liveRef.current = live;
+  }, [live]);
+  useEffect(
+    () =>
+      useStore.subscribe((st, prev) => {
+        if (st.review?.id === prev.review?.id || !prev.review || stillOn(prev.review.id)) return;
+        undo.current = [];
+        redo.current = [];
+        const l = liveRef.current;
+        if (l && !stillOn(l.review_id)) {
+          setLive(null);
+          setEditing(null);
+        }
+      }),
+    [],
   );
 
   // undo / redo / delete events (from shortcuts)
@@ -228,11 +287,11 @@ export function DrawLayer({ geom }: { geom: StageGeom }) {
     };
   }, [commit, set]);
 
-  function make(type: Shape["type"], data: Shape["data"], st: ShapeStyle = style): Shape {
+  function make(type: Shape["type"], data: Shape["data"], st: ShapeStyle = style, page = review?.id || ""): Shape {
     const now = new Date().toISOString();
     return {
       id: newId(),
-      review_id: review?.id || "",
+      review_id: page,
       viewport_width: viewport,
       type,
       data,
@@ -252,17 +311,20 @@ export function DrawLayer({ geom }: { geom: StageGeom }) {
       finishText();
       if (tool !== "text") return;
     }
+    // the page the drawing belongs to, bound now (with Auto pages: only while the frame is its document)
+    const page = pageInFrame()?.id;
+    if (!page) return;
     const { x, y } = geom.toPage(e.clientX, e.clientY);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     const pressure = e.pressure || 0.5;
-    if (tool === "pen" || tool === "highlighter") setLive(make(tool, { points: [[x, y, pressure]] }));
-    else if (tool === "line" || tool === "arrow") setLive(make(tool, { x, y, x2: x, y2: y }));
-    else if (tool === "rect" || tool === "ellipse") setLive(make(tool, { x, y, w: 0, h: 0 }));
+    if (tool === "pen" || tool === "highlighter") setLive(make(tool, { points: [[x, y, pressure]] }, style, page));
+    else if (tool === "line" || tool === "arrow") setLive(make(tool, { x, y, x2: x, y2: y }, style, page));
+    else if (tool === "rect" || tool === "ellipse") setLive(make(tool, { x, y, w: 0, h: 0 }, style, page));
     else if (tool === "text") {
       // The native focus change of this pointerdown would land *after* React
       // mounts the editor and blur it straight away — keep focus where it is.
       e.preventDefault();
-      const s = make("text", { x, y, text: "" });
+      const s = make("text", { x, y, text: "" }, style, page);
       setEditing({ id: s.id, x, y, text: "" });
       setLive(s);
     }
@@ -293,6 +355,10 @@ export function DrawLayer({ geom }: { geom: StageGeom }) {
 
   function onUp() {
     if (!live || tool === "text") return;
+    if (!stillOn(live.review_id)) {
+      setLive(null);
+      return;
+    }
     const d = live.data;
     const tiny =
       (d.points && d.points.length < 2) ||

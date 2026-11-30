@@ -8,8 +8,10 @@ import { FIXTURE, createProject, signIn } from "./helpers";
  * bulk delete. Same setup as folders.spec.ts.
  */
 
+// each page its own address (a hash route of the fixture): a project holds one page per address
+let pages = 0;
 async function addPage(page: Page, projectId: string, title: string, extra: Record<string, unknown> = {}) {
-  const res = await page.request.post("/api/reviews", { data: { project_id: projectId, url: FIXTURE, viewport: 1440, title, ...extra } });
+  const res = await page.request.post("/api/reviews", { data: { project_id: projectId, url: `${FIXTURE}#/page-${++pages}`, viewport: 1440, title, ...extra } });
   expect(res.ok()).toBeTruthy();
   return (await res.json()).review as { id: string; title: string };
 }

@@ -5,6 +5,7 @@ import type { Attachment, Comment, Profile, Shape, ShapeStyle, ShapeType, TextEd
 import type { PublicReview } from "./review";
 import type { ElementInfo, Rect } from "./frame/dom";
 import type { SiteSessionState } from "./site-session";
+import type { PageIndex } from "./pages/listing";
 
 export type Mode = "browse" | "comment" | "draw" | "inspect" | "text";
 /**
@@ -30,6 +31,26 @@ export interface HoverInfo {
   box?: ReturnType<typeof import("./frame/dom").boxModel>;
 }
 
+/**
+ * The page being reviewed. With Auto pages a reviewer can browse to an
+ * address the project has no page for yet: that page is `pending` — shown
+ * like any page, with an id of its own ("pending:<key>") that never reaches
+ * the server, until the first markup adds it (lib/pages/ensure-client.ts).
+ */
+export type WorkspaceReview = PublicReview & { pending?: { key: string } };
+
+export function isPending(r: { id: string } | null | undefined): boolean {
+  return Boolean(r?.id.startsWith("pending:"));
+}
+
+/**
+ * Why the overlays are paused while Auto pages browses: the frame is on
+ * another website (`offsite`; `page` when the project has a page for that
+ * exact address), or on the live site of a page that is frozen in Redline
+ * (`frozen-live`, after "Back to the live site").
+ */
+export type AutoStop = { kind: "offsite"; url: string; page: { id: string; title: string } | null } | { kind: "frozen-live"; url: string; page: { id: string; title: string } };
+
 export interface DraftPin {
   px: number;
   py: number;
@@ -40,6 +61,8 @@ export interface DraftPin {
   element_label: string | null;
   /** the composer has text — don't discard on click-outside */
   dirty?: boolean;
+  /** the page the draft was started on: it is saved there even if the site moved on under it */
+  page?: WorkspaceReview;
 }
 
 export interface Toast {
@@ -50,7 +73,35 @@ export interface Toast {
 }
 
 interface State {
-  review: PublicReview | null;
+  review: WorkspaceReview | null;
+  /** the page the workspace was opened for (/r/<id>); its host is where Auto pages adds pages (D1) */
+  home: PublicReview | null;
+  /** the project's Auto pages switch (lib/pages/session.ts) */
+  autoPages: boolean;
+  /** the project's pages and their addresses (GET /api/projects/[id]/pages); null until loaded */
+  pageIndex: PageIndex | null;
+  /** what the frame shows; `n` counts loads (see FrameController.load) */
+  frameTarget: { src: string; n: number } | null;
+  /**
+   * A saved state's frozen copy shown in a second frame beside the live one
+   * (a tab of the page, see StateTabs): while it is set the live frame stays
+   * loaded but hidden, and comes back as it was when "Page" is picked.
+   */
+  tabFrame: { src: string; n: number } | null;
+  /** "Save this state as a tab" is open (⇧P): the tab strip shows, with the new tab to come */
+  savingState: boolean;
+  /** the site address the live frame is on now */
+  siteUrl: string | null;
+  autoStop: AutoStop | null;
+  /** a frozen page reached while browsing shows its frozen copy; this is the live address it was reached at */
+  frozenFrom: string | null;
+  /**
+   * With Auto pages: the page whose document the frame shows, as decided for
+   * the address it is on. Null while that is undecided (a new address, the
+   * page index still loading) or the frame is on no page (another website):
+   * markup is drawn and made only while it is the page on screen.
+   */
+  frameOwner: string | null;
   viewOnly: boolean;
   comments: Comment[];
   shapes: Shape[];
@@ -141,6 +192,19 @@ interface State {
 }
 
 const READ_KEY = "redline:read:";
+
+/** Pending pages added from this tab → their real id (lib/pages/session.ts fills it). */
+export const adoptedIds = new Map<string, string>();
+
+/**
+ * Whether a row belongs to the page on screen. A request that returns after
+ * the site moved on to another page (a resolve, an edit, a reaction, a late
+ * realtime event) must not put its row into that page's lists — nor, through
+ * them, into the page cache.
+ */
+function onScreen(s: { review: WorkspaceReview | null }, reviewId: string | null | undefined): boolean {
+  return !s.review || !reviewId || s.review.id === reviewId || adoptedIds.get(reviewId) === s.review.id;
+}
 const byCreated = (a: { created_at: string }, b: { created_at: string }) => a.created_at.localeCompare(b.created_at);
 
 /** Per-tab presence key; identity comes from the signed-in profile. */
@@ -150,6 +214,16 @@ function initialViewer(): Viewer {
 
 export const useStore = create<State>((set, get) => ({
   review: null,
+  home: null,
+  autoPages: false,
+  pageIndex: null,
+  frameTarget: null,
+  siteUrl: null,
+  autoStop: null,
+  frozenFrom: null,
+  frameOwner: null,
+  tabFrame: null,
+  savingState: false,
   viewOnly: false,
   comments: [],
   shapes: [],
@@ -222,6 +296,7 @@ export const useStore = create<State>((set, get) => ({
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
   upsertComment: (c) =>
     set((s) => {
+      if (!onScreen(s, c.review_id)) return {};
       const i = s.comments.findIndex((x) => x.id === c.id);
       if (i === -1) return { comments: [...s.comments, c].sort((a, b) => a.created_at.localeCompare(b.created_at)) };
       const next = s.comments.slice();
@@ -231,6 +306,7 @@ export const useStore = create<State>((set, get) => ({
   removeComment: (id) => set((s) => ({ comments: s.comments.filter((c) => c.id !== id && c.parent_id !== id) })),
   upsertShape: (sh) =>
     set((s) => {
+      if (!onScreen(s, sh.review_id)) return {};
       const i = s.shapes.findIndex((x) => x.id === sh.id);
       if (i === -1) return { shapes: [...s.shapes, sh].sort((a, b) => a.z - b.z) };
       const next = s.shapes.slice();
@@ -241,6 +317,7 @@ export const useStore = create<State>((set, get) => ({
   setTextEdits: (edits) => set({ textEdits: [...edits].sort(byCreated) }),
   upsertTextEdit: (e) =>
     set((s) => {
+      if (!onScreen(s, e.review_id)) return {};
       // one edit per block: a row for the same selector under another id (a concurrent first save) is replaced
       const rest = s.textEdits.filter((x) => x.id !== e.id && !(x.review_id === e.review_id && x.selector === e.selector));
       return { textEdits: [...rest, e].sort(byCreated) };
@@ -285,7 +362,8 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null;
 /** Keep the browser copy immediately and the account copy shortly after. */
 function saveReads(get: () => State) {
   const rid = get().review?.id;
-  if (!rid) return;
+  // a page not in the project yet has nothing to keep read marks on
+  if (!rid || isPending(get().review)) return;
   try {
     localStorage.setItem(READ_KEY + rid, JSON.stringify(get().readAt));
   } catch {
@@ -308,7 +386,7 @@ export function mergeReads(remote: Record<string, string>) {
     return { readAt };
   });
   const rid = useStore.getState().review?.id;
-  if (rid) {
+  if (rid && !isPending(useStore.getState().review)) {
     try {
       localStorage.setItem(READ_KEY + rid, JSON.stringify(useStore.getState().readAt));
     } catch {

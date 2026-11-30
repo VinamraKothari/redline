@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { api } from "@/lib/api";
+import { useEffect } from "react";
 import type { PublicReview } from "@/lib/review";
-import { startRealtime, type RealtimeHandle } from "@/lib/realtime";
-import { loadReadState, mergeReads, useStore } from "@/lib/store";
+import { RealtimeContext } from "@/lib/realtime";
+import { loadReadState, useStore } from "@/lib/store";
 import { TooltipProvider } from "@/components/ui/primitives";
 import { TopBar } from "./TopBar";
+import { StateTabs } from "./StateTabs";
 import { LeftRail } from "./LeftRail";
 import { Stage } from "./Stage";
 import { RightPanel } from "./panels/RightPanel";
@@ -16,26 +16,33 @@ import { useMe } from "@/components/home/AccountMenu";
 import { SettingsDialogHost } from "@/components/settings/SettingsDialog";
 import { useShortcuts } from "@/lib/hooks/useShortcuts";
 import { useTextEdits } from "@/lib/text-edits/useTextEdits";
+import { OPENED_EXISTING, takeOpenedExisting } from "@/lib/pages/opened";
+import { startSession, usePageSession } from "@/lib/pages/session";
 import { cn } from "@/lib/util";
 import { PanelRightOpen } from "lucide-react";
 import { IconButton, Tip } from "@/components/ui/primitives";
 
-export const RealtimeContext = { current: null as RealtimeHandle | null };
+export { RealtimeContext };
 
 export function Workspace({
   initial,
   viewOnly,
   focusComment,
+  openAt,
+  autoPages,
 }: {
   initial: PublicReview;
   viewOnly: boolean;
   focusComment: string | null;
+  /** `?u=`: the address on the page's website the reviewer was browsing (Auto pages) */
+  openAt: string | null;
+  /** the project's Auto pages switch as the page was served (the page index keeps it current) */
+  autoPages: boolean;
 }) {
   const set = useStore((s) => s.set);
   const fullscreen = useStore((s) => s.fullscreen);
   const mode = useStore((s) => s.mode);
   const panel = useStore((s) => s.panel);
-  const loaded = useRef(false);
 
   // initial state
   useEffect(() => {
@@ -47,6 +54,9 @@ export function Workspace({
       mode: viewOnly ? "browse" : "comment",
       panel: "comments",
       activeThread: focusComment,
+      // the previous page's markup must not flash on this one while it loads
+      comments: [],
+      shapes: [],
       // copy edits belong to the page: the next one starts without them (useTextEdits loads its own)
       textEdits: [],
       textEditStatus: {},
@@ -63,35 +73,17 @@ export function Workspace({
       measureTarget: null,
       draft: null,
     });
+    startSession(initial, { openAt, autoPages });
+    // the add-page box (or "Review this page") found this address already in the project
+    if (takeOpenedExisting(initial.id)) useStore.getState().toast(OPENED_EXISTING, "success");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initial.id]);
 
-  // full load (with owner key) + realtime
-  useEffect(() => {
-    if (loaded.current) return;
-    loaded.current = true;
-    let handle: RealtimeHandle | null = null;
-    (async () => {
-      try {
-        const data = await api.loadReview(initial.id);
-        set({ review: data.review, comments: data.comments, shapes: data.shapes });
-        // read state from other devices (best effort)
-        api.getReads(initial.id).then(({ reads }) => mergeReads(reads)).catch(() => {});
-      } catch (e) {
-        useStore.getState().toast((e as Error).message, "error");
-      }
-      handle = startRealtime(initial.id);
-      RealtimeContext.current = handle;
-    })();
-    return () => {
-      handle?.stop();
-      RealtimeContext.current = null;
-    };
-  }, [initial.id, set]);
-
+  // the page on screen (which browsing changes): its markup and realtime; the project's page index
+  usePageSession();
   useShortcuts();
   useMe();
-  useTextEdits(initial.id);
+  useTextEdits();
 
   // keep presence in sync once the profile arrives (or changes)
   useEffect(() => {
@@ -108,6 +100,7 @@ export function Workspace({
     <TooltipProvider>
       <div className={cn("flex h-full flex-col overflow-hidden bg-paper", fullscreen && "bg-canvas")}>
         {!fullscreen && <TopBar />}
+        {!fullscreen && <StateTabs />}
         <div className="relative flex min-h-0 flex-1">
           {!fullscreen && <LeftRail />}
           <Stage />

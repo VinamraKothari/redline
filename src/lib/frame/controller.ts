@@ -14,7 +14,17 @@ export class FrameController {
   private docCleanup: Array<() => void> = [];
   private raf = 0;
   private mutationTimer = 0;
-  onNavigate: ((url: string, newTab: boolean) => void) | null = null;
+  /** a navigation the page asked for: a link (`newTab` for target=_blank), a GET form, `location.href`, or `window.open` (`popup`) */
+  onNavigate: ((url: string, how: "here" | "new-tab" | "popup") => void) | null = null;
+  /**
+   * The document moved to another address without loading a new one (a
+   * single-page app's router, a hash route, Back inside it). `touched`: the
+   * reviewer had used the page by then; before that it is the site settling
+   * on its own address. `kind`: push, replace, pop or hash.
+   */
+  onLocation: ((url: string, touched: boolean, kind: string) => void) | null = null;
+  /** the document's title changed (client-rendered sites rename it after a route change) */
+  onTitle: ((title: string) => void) | null = null;
   /**
    * A proxied document started in the frame (the bridge's first message) —
    * including ones the host never asked for: a form the browser submitted, a
@@ -40,8 +50,10 @@ export class FrameController {
       const d = e.data;
       if (!d || !d.__redline) return;
       if (e.source !== iframe.contentWindow) return;
-      if (d.type === "navigate") this.onNavigate?.(d.url, Boolean(d.newTab || d.popup));
+      if (d.type === "navigate") this.onNavigate?.(d.url, d.popup ? "popup" : d.newTab ? "new-tab" : "here");
       if (d.type === "bridge-hello") this.onDocument?.(String(d.url || ""), String(d.finalUrl || d.url || ""), this.isReadyDocument());
+      if (d.type === "location" && typeof d.url === "string") this.onLocation?.(d.url, Boolean(d.touched), String(d.kind || ""));
+      if (d.type === "title" && typeof d.title === "string") this.onTitle?.(d.title);
       if (d.type === "crashed") this.onCrashed?.(String(d.reason || ""));
       if (d.type === "hover-locked") {
         useStore.getState().set({ hoverLocked: true });
@@ -354,6 +366,50 @@ export class FrameController {
     }
   }
 
+  /**
+   * The site address the live document shows right now (bridge version 2),
+   * or null for a frozen copy, an upload, or a document without the hook.
+   * Authoritative at the moment of a markup, even if a location message was
+   * missed.
+   */
+  currentUrl(): string | null {
+    try {
+      if (this.doc?.location.pathname.startsWith("/api/snapshot")) return null;
+      return this.hooks?.currentUrl?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Load `src` into the frame — the one place the frame is ever pointed
+   * anywhere. Each load gets a fresh <iframe> (Stage keys it by
+   * `frameTarget.n`): a new frame's first document adds no entry to the
+   * browser's history, so Back and Forward are the host's to manage (see
+   * lib/pages/session.ts), and switching the page being reviewed never
+   * reloads the site.
+   */
+  load(src: string) {
+    const st = useStore.getState();
+    // a live load leaves any saved state's tab (the live frame is the one shown again)
+    st.set({ frameTarget: { src, n: (st.frameTarget?.n ?? 0) + 1 }, tabFrame: null, frameReady: false, frameError: null, hoverLocked: false, hover: null, selected: null, measureTarget: null });
+  }
+
+  /**
+   * Show a saved state's frozen copy in the second frame (a tab of the
+   * page): the live frame keeps its document, hidden, for when the page's own
+   * tab is picked again (`hideTab`).
+   */
+  showTab(src: string) {
+    const st = useStore.getState();
+    st.set({ tabFrame: { src, n: (st.tabFrame?.n ?? 0) + 1 }, frameReady: false, frameError: null, hoverLocked: false, hover: null, selected: null, measureTarget: null });
+  }
+
+  /** Back to the live frame, still loaded: Stage attaches it again, and its document is ready as it was. */
+  hideTab() {
+    useStore.getState().set({ tabFrame: null, frameReady: false, hover: null, selected: null, measureTarget: null });
+  }
+
   /** Scroll position to restore once the next document has loaded (a page frozen halfway down opens there). */
   private pendingScroll: { x: number; y: number } | null = null;
   scrollAfterLoad(pos: { x: number; y: number }) {
@@ -390,6 +446,7 @@ interface BridgeHooks {
   holdHover?: () => HoverHold;
   releaseHover?: () => void;
   movedTo?: () => string | null;
+  currentUrl?: () => string;
 }
 
 let singleton: FrameController | null = null;

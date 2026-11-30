@@ -10,6 +10,8 @@ import { withOriginal } from "@/lib/text-edits/sync";
 import { parseFigmaUrl } from "@/lib/figma/spec";
 import { isDevComment } from "@/lib/figma/dev";
 import { useStore } from "@/lib/store";
+import { ensurePage } from "@/lib/pages/ensure-client";
+import { pageInFrame, stillOn } from "@/lib/pages/session";
 import { openSettings } from "@/components/settings/SettingsDialog";
 
 const LINK_KEY = "redline:figma:";
@@ -75,6 +77,11 @@ export function FigmaCompareDialog({ open, onOpenChange }: { open: boolean; onOp
       /* ignore */
     }
     try {
+      // a page Auto pages hasn't added yet is added first: the developer comments go on it
+      setPhase("Adding this page to the project…");
+      const bound = pageInFrame();
+      if (!bound) throw new Error("The page is still loading — try again in a moment.");
+      const page = await ensurePage(bound);
       setPhase("Loading every part of the page…");
       await frame().warmUp();
       await waitForImages(doc);
@@ -86,14 +93,16 @@ export function FigmaCompareDialog({ open, onOpenChange }: { open: boolean; onOp
         win.scrollTo(0, 0);
         await new Promise((r) => setTimeout(r, 250));
       }
+      // the site moved on to another page while it loaded: its elements are not this page's
+      if (!stillOn(page.id)) throw new Error("The page changed while it was being read — nothing was compared. Open the page again and retry.");
       // the page's own copy: copy edits are Redline's, not the implementation's
       const snapshot = withOriginal(() => snapshotDocument(doc));
       if (win && scrolled) win.scrollTo(0, scrolled);
       setPhase(`Comparing ${snapshot.nodes.length} elements with Figma…`);
-      const res = await api.figmaCompare(review.id, url.trim(), snapshot, viewport);
-      // adopt the new state of the comment list (created + removed) in one go
-      const data = await api.loadReview(review.id);
-      set({ comments: data.comments, showDevComments: true, commentFilter: "dev" });
+      const res = await api.figmaCompare(page.id, url.trim(), snapshot, viewport);
+      // adopt the new state of the comment list (created + removed) in one go — on that page, if it's still on screen
+      const data = await api.loadReview(page.id);
+      if (useStore.getState().review?.id === page.id) set({ comments: data.comments, showDevComments: true, commentFilter: "dev" });
       toast(
         res.findings === 0
           ? `No differences found against “${res.figma.name}”.`
@@ -102,7 +111,8 @@ export function FigmaCompareDialog({ open, onOpenChange }: { open: boolean; onOp
       );
       onOpenChange(false);
     } catch (err) {
-      setError((err as Error).message || "The comparison failed.");
+      // (a question was asked instead: a sign-in screen isn't added without one)
+      if ((err as Error).name !== "AskedFirst") setError((err as Error).message || "The comparison failed.");
     } finally {
       setPhase(null);
     }

@@ -3,19 +3,21 @@
 import { memo, useEffect, useRef, useState, type DragEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AppWindow, Check, ExternalLink, Folder as FolderIcon, FolderInput, Globe, ImageDown, MoreHorizontal, Pencil, Snowflake, Trash2 } from "lucide-react";
+import { AppWindow, Check, ExternalLink, Folder as FolderIcon, FolderInput, Globe, ImageDown, Layers, Merge, MoreHorizontal, Pencil, Snowflake, Trash2 } from "lucide-react";
 import { ContextMenu, IconButton, Input, Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/primitives";
 import { api } from "@/lib/api";
 import type { PublicReview } from "@/lib/review";
 import type { OpenThreadCount } from "@/lib/types";
 import { cn, hostOf, timeAgo } from "@/lib/util";
 import { MoveToProjectDialog } from "./MoveDialog";
-import { DeletePagesDialog } from "./SelectionBar";
+import { DeletePagesDialog, type StatesChoice } from "./SelectionBar";
 import { isMenuKey, modifiersOf, pointUnder, type Modifiers, type Point } from "./selection";
 import { ThreadBadges } from "./ThreadBadges";
+import { StatesChip } from "./States";
 
 /**
- * A page of a project: preview image with the unresolved-comment badges,
+ * A page of a project: preview image with the unresolved-comment badges
+ * (its saved states' threads included) and the chip of its saved states,
  * title, meta, and — for people who may change it — a menu with rename, move
  * to a folder or another project, and delete; the same menu opens on a
  * right-click. A click on the card selects it (the project page keeps the
@@ -27,6 +29,8 @@ import { ThreadBadges } from "./ThreadBadges";
 export const PageTile = memo(function PageTile({
   r,
   counts,
+  states,
+  stateCounts,
   canMoveToFolder,
   canEdit,
   canDelete,
@@ -36,13 +40,20 @@ export const PageTile = memo(function PageTile({
   onMenu,
   onDragStart,
   onRequestMove,
+  onRequestTab,
+  onRequestMerge,
   onDelete,
+  mayDelete,
   onChanged,
   onError,
 }: {
   r: PublicReview;
-  /** unresolved threads of this page; absent = none */
+  /** unresolved threads of this page and its saved states; absent = none */
   counts?: OpenThreadCount;
+  /** its saved states (tabs), shown as a chip rather than cards; absent = none */
+  states?: readonly PublicReview[];
+  /** each state's own unresolved threads, for the chip's menu */
+  stateCounts: Readonly<Record<string, OpenThreadCount | undefined>>;
   /** is there anywhere else in the project to put it? (no folders and already at the root = nowhere) */
   canMoveToFolder: boolean;
   canEdit: boolean;
@@ -57,8 +68,14 @@ export const PageTile = memo(function PageTile({
   onDragStart: (e: DragEvent<HTMLElement>, id: string) => void;
   /** "Move to folder…": the project page opens its dialog, shared with folders and selections */
   onRequestMove: (id: string) => void;
+  /** "Make this a tab of…" — given only when this page could become a saved state of another (a frozen page without tabs of its own) */
+  onRequestTab?: (id: string) => void;
+  /** "Merge into another page…" — given to editors once the database can merge (migration 012) */
+  onRequestMerge?: (id: string) => void;
   /** delete (already confirmed) — the project page's bulk delete, so one page and many behave alike */
-  onDelete: (ids: string[]) => void;
+  onDelete: (ids: string[], states: StatesChoice) => void;
+  /** may this person delete that saved state with the page ("Delete them too") */
+  mayDelete?: (r: PublicReview) => boolean;
   onChanged: () => void;
   onError: (msg: string) => void;
 }) {
@@ -152,6 +169,16 @@ export const PageTile = memo(function PageTile({
           <MenuItem onSelect={() => setMovingToProject(true)}>
             <FolderInput size={13} /> Move to project…
           </MenuItem>
+          {onRequestTab && (
+            <MenuItem onSelect={() => onRequestTab(r.id)}>
+              <Layers size={13} /> Make this a tab of…
+            </MenuItem>
+          )}
+          {onRequestMerge && (
+            <MenuItem onSelect={() => onRequestMerge(r.id)}>
+              <Merge size={13} /> Merge into another page…
+            </MenuItem>
+          )}
           <MenuItem onSelect={refreshPreview} disabled={refreshing}>
             <ImageDown size={13} /> Refresh preview
           </MenuItem>
@@ -266,6 +293,11 @@ export const PageTile = memo(function PageTile({
           </div>
         )}
         <ThreadBadges counts={counts} className="absolute right-2 top-2" />
+        {states && states.length > 0 && (
+          <div className="absolute bottom-2 left-2">
+            <StatesChip states={states} counts={stateCounts} canEdit={canEdit} onChanged={onChanged} onError={onError} />
+          </div>
+        )}
       </div>
       <div className="flex items-start gap-2 px-3 py-2.5">
         {renaming ? (
@@ -319,7 +351,7 @@ export const PageTile = memo(function PageTile({
       <ContextMenu at={menuAt} onClose={() => setMenuAt(null)} label={`Actions for ${r.title}`} onCloseAutoFocus={focusRenameOnClose}>
         {items}
       </ContextMenu>
-      {deleting && <DeletePagesDialog selected={1} deletable={[r]} onClose={() => setDeleting(false)} onDelete={onDelete} />}
+      {deleting && <DeletePagesDialog selected={1} deletable={[r]} statesOf={() => states} mayDelete={mayDelete} onClose={() => setDeleting(false)} onDelete={onDelete} />}
       {movingToProject && <MoveToProjectDialog reviews={[r]} onClose={() => setMovingToProject(false)} onMoved={onChanged} onError={onError} />}
     </li>
   );

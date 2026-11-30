@@ -2,7 +2,7 @@
 
 import { ArrowUpRight, Circle, Eraser, Highlighter, Minus, MousePointer2, Pencil, Redo2, Square, Type, Undo2, Users } from "lucide-react";
 import { IconButton, Tip } from "@/components/ui/primitives";
-import { useStore } from "@/lib/store";
+import { isPending, useStore } from "@/lib/store";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/util";
 
@@ -31,7 +31,8 @@ export function DrawToolbar() {
   const toast = useStore((s) => s.toast);
 
   async function clear() {
-    if (!review) return;
+    // a page Auto pages hasn't added yet has nothing saved to clear
+    if (!review || isPending(review)) return;
     const mine = shapes.filter((s) => s.viewport_width === viewport);
     if (!mine.length) return;
     if (!confirm(`Remove all ${mine.length} drawing${mine.length > 1 ? "s" : ""} at ${viewport}px? This can't be undone.`)) return;

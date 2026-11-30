@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Bold, Check, Italic, Link2, Link2Off, RotateCcw, Underline } from "lucide-react";
-import { useStore } from "@/lib/store";
+import { isPending, useStore, type WorkspaceReview } from "@/lib/store";
+import { pageInFrame, stillOn } from "@/lib/pages/session";
+import { ensurePage, quietError } from "@/lib/pages/ensure-client";
 import { frame } from "@/lib/frame/controller";
 import { buildSelector, pageRect, resolveSelector, type Rect } from "@/lib/frame/dom";
 import type { TextEdit } from "@/lib/types";
@@ -37,6 +39,8 @@ interface Meta {
   selector: string;
   label: string;
   editId: string | null;
+  /** the page the edit was started on: it is saved there, or not at all */
+  page: WorkspaceReview;
 }
 
 /**
@@ -83,6 +87,8 @@ export function TextLayer({ geom }: { geom: StageGeom }) {
   const toolbar = useRef<HTMLDivElement>(null);
   const cursorStyle = useRef<HTMLStyleElement | null>(null);
   const hoverEl = useRef<Element | null>(null);
+  /** the edit whose page is being added before it ends (see commit) */
+  const adding = useRef<TextSession | null>(null);
 
   /** Cursor hints in the frame: the text cursor over the block under the pointer and the one being edited. */
   const paintCursor = useCallback(() => {
@@ -134,6 +140,25 @@ export function TextLayer({ geom }: { geom: StageGeom }) {
   }, [paintCursor]);
 
   /**
+   * The page an edit was started on is no longer on screen (a single-page
+   * app moved on under the open editor): the edit ends without saving —
+   * it was made for the other page — and the typed copy stays one click away.
+   */
+  const abandon = useCallback(() => {
+    const s = session.current;
+    const m = meta.current;
+    if (!s || !m) return;
+    const typed = normalizeText(s.html());
+    const dirty = s.dirty();
+    cancel();
+    if (!dirty) return;
+    useStore.getState().toast(`The page changed while you were editing, so your copy change to ${m.label} wasn't saved.`, "error", {
+      label: "Copy the text",
+      onClick: () => void navigator.clipboard?.writeText(typed).catch(() => {}),
+    });
+  }, [cancel]);
+
+  /**
    * End the session and save what changed. Emptying a block entirely is never
    * saved by accident: Enter / Done ask first ("confirmed" is the answer), and
    * a click elsewhere puts the text back.
@@ -141,7 +166,7 @@ export function TextLayer({ geom }: { geom: StageGeom }) {
   const commit = useCallback((how: "enter" | "outside" | "confirmed" = "outside") => {
     const s = session.current;
     const m = meta.current;
-    if (!s || !m) return;
+    if (!s || !m || adding.current) return;
     if (how !== "confirmed" && s.dirty() && !normalizeText(s.html())) {
       if (how === "enter") {
         setEmptyAsk(true);
@@ -149,6 +174,27 @@ export function TextLayer({ geom }: { geom: StageGeom }) {
       }
       cancel();
       useStore.getState().toast("The emptied text wasn't saved. To remove all of it, press Enter and confirm.");
+      return;
+    }
+    // the site moved on to another page while this was edited: never saved to that one
+    if (!stillOn(m.page.id)) return abandon();
+    // A page Auto pages hasn't added yet is added before the edit ends: if that fails, the editor
+    // stays open with the new copy in it and nothing is saved.
+    const page = m.page;
+    if (s.dirty() && isPending(useStore.getState().review)) {
+      adding.current = s;
+      const again = () => session.current === s && window.dispatchEvent(new CustomEvent("redline:text-commit", { detail: how }));
+      ensurePage(page, { retry: again }).then(
+        () => {
+          adding.current = null;
+          // the same edit, still open: end it now that its page exists
+          if (session.current === s) window.dispatchEvent(new CustomEvent("redline:text-commit", { detail: how }));
+        },
+        (e) => {
+          adding.current = null;
+          if (!quietError(e)) useStore.getState().toast((e as Error).message || "That didn't work.", "error");
+        },
+      );
       return;
     }
     setEmptyAsk(false);
@@ -173,10 +219,23 @@ export function TextLayer({ geom }: { geom: StageGeom }) {
         after,
         existing,
         rebase: Boolean(existing && found && found !== "applied"),
+        pageId: page.id,
       });
     }
     syncFrame();
-  }, [paintCursor, cancel]);
+  }, [paintCursor, cancel, abandon]);
+
+  // a switch of the page on screen ends an edit started on another page
+  const pageId = useStore((s) => s.review?.id ?? null);
+  useEffect(() => {
+    const m = meta.current;
+    if (session.current && m && !stillOn(m.page.id)) abandon();
+  }, [pageId, abandon]);
+  useEffect(() => {
+    const again = (e: Event) => commit((e as CustomEvent<"enter" | "outside" | "confirmed">).detail);
+    window.addEventListener("redline:text-commit", again);
+    return () => window.removeEventListener("redline:text-commit", again);
+  }, [commit]);
 
   const openLink = useCallback(() => {
     const s = session.current;
@@ -188,6 +247,9 @@ export function TextLayer({ geom }: { geom: StageGeom }) {
   /** Start editing `block` with the caret at `caret` characters of its new copy (null: the end). */
   const begin = useCallback(
     (block: HTMLElement, caret: number | null): boolean => {
+      // the page the edit belongs to, bound now (with Auto pages: only while the frame is its document)
+      const page = pageInFrame();
+      if (!page) return false;
       const doc = block.ownerDocument;
       const selector = buildSelector(block);
       const edit = useStore.getState().textEdits.find((e) => resolveSelector(doc, e.selector) === block) ?? null;
@@ -203,7 +265,7 @@ export function TextLayer({ geom }: { geom: StageGeom }) {
         onState: () => refresh(),
       });
       // the label quotes the page's own copy of the block
-      meta.current = { selector: edit?.selector ?? selector, label: applied ? edit.label : blockLabel(block, normalizeText(original)), editId: edit?.id ?? null };
+      meta.current = { page, selector: edit?.selector ?? selector, label: applied ? edit.label : blockLabel(block, normalizeText(original)), editId: edit?.id ?? null };
       session.current = s;
       s.begin(applied ? editedHtml(edit) : null, caret);
       hoverEl.current = null;

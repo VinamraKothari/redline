@@ -33,6 +33,7 @@ import {
   Tip,
 } from "@/components/ui/primitives";
 import {
+  isPending,
   isUnread,
   repliesOf,
   threadRoots,
@@ -41,6 +42,8 @@ import {
   type CommentSort,
 } from "@/lib/store";
 import { frame } from "@/lib/frame/controller";
+import { placePreview } from "@/lib/pages/resolve";
+import { canAddPages, showFrozen } from "@/lib/pages/session";
 import { mentionsIn, plainText } from "@/components/comments/CommentBody";
 import type { Comment } from "@/lib/types";
 import { cn, timeAgo } from "@/lib/util";
@@ -216,6 +219,18 @@ export function CommentsPanel() {
   const toast = useStore((s) => s.toast);
   const showDevComments = useStore((s) => s.showDevComments);
   const settings = useStore((s) => s.settings);
+  const index = useStore((s) => s.pageIndex);
+  const autoPages = useStore((s) => s.autoPages);
+  const navigatedAway = useStore((s) => s.navigatedAway);
+  const autoStop = useStore((s) => s.autoStop);
+  // viewers and view-only links read comments, they don't write them: no "Press C" and no "+ Comment"
+  const canComment = useStore((s) => !s.viewOnly && s.home?.role !== "view");
+  // the frame is on an address whose page isn't known yet (the project's pages are still loading)
+  const undecided = useStore((s) => s.autoPages && s.frameReady && !s.navigatedAway && s.frameOwner !== s.review?.id);
+  // (not while the frame is on another website: nothing is added there)
+  const notAdded = isPending(review) && !navigatedAway;
+  // where the first comment files a page Auto pages hasn't added yet — the server decides; this is what it will most likely say
+  const addsTo = notAdded && review && index ? [index.project.name, ...placePreview(index.folders, review.url)].filter(Boolean).join(" › ") : null;
   const [openResolved, setOpenResolved] = useState(true);
   const [onlyViewport, setOnlyViewport] = useState(false);
   // every developer thread on the page, and how many the account's category / severity choice lets through
@@ -409,12 +424,32 @@ export function CommentsPanel() {
         )}
       </div>
 
+      {(autoStop || undecided) && (
+        <div role="status" className="mx-3 mt-2 flex items-center gap-2 rounded-md bg-hover px-2.5 py-2 text-[12px] leading-snug text-ink-2">
+          <span className="min-w-0 flex-1">
+            {!autoStop
+              ? "Looking this address up in the project…"
+              : autoStop.kind === "frozen-live"
+                ? "Comments for this page are on its frozen version."
+                : "You're on another website — nothing is added here, and these comments belong to the last page."}
+          </span>
+          {autoStop?.kind === "frozen-live" && (
+            <button type="button" onClick={showFrozen} className="shrink-0 text-[11.5px] font-medium text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink">
+              Show frozen version
+            </button>
+          )}
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-2">
         {threads.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
             <MessageSquare size={22} className="text-ink-3" />
             <p className="text-[12.5px] text-ink-2">
-              {comments.length === 0
+              {comments.length === 0 && notAdded
+                ? autoPages && canAddPages()
+                  ? `Your first comment adds this page to ${addsTo || "the project"}.`
+                  : "No comments on this page yet."
+                : comments.length === 0
                 ? "No comments yet."
                 : filter === "dev" && devCount > 0 && devShown === 0
                   ? `All ${devCount} developer comment${devCount === 1 ? " is" : "s are"} hidden by your settings.`
@@ -425,7 +460,7 @@ export function CommentsPanel() {
                 Choose which to show in Settings
               </button>
             )}
-            {comments.length === 0 && (
+            {canComment && comments.length === 0 && !autoStop && !undecided && !(notAdded && !(autoPages && canAddPages())) && (
               <p className="text-[11.5px] leading-relaxed text-ink-3">
                 Press <span className="kbd">C</span> and click anywhere on the
                 page to leave one. Drag to comment on an area.
@@ -542,14 +577,11 @@ export function CommentsPanel() {
             </div>
           )}
         </div>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="ml-auto shrink-0"
-          onClick={() => set({ mode: "comment" })}
-        >
-          + Comment <span className="kbd ml-1">C</span>
-        </Button>
+        {canComment && (
+          <Button size="sm" variant="ghost" className="ml-auto shrink-0" onClick={() => set({ mode: "comment" })}>
+            + Comment <span className="kbd ml-1">C</span>
+          </Button>
+        )}
       </div>
     </div>
   );

@@ -3,8 +3,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AppWindow, ArrowRight, ChevronLeft, CornerUpLeft, FileCode2, Folder as FolderIcon, FolderInput, FolderPlus, Monitor, MoreHorizontal, Pencil, Smartphone, SquareDashedMousePointer, Tablet, Trash2, Users } from "lucide-react";
-import { api } from "@/lib/api";
+import { AppWindow, ArrowRight, ChevronLeft, CornerUpLeft, FileCode2, Folder as FolderIcon, FolderInput, FolderPlus, Merge, Monitor, MoreHorizontal, Pencil, Smartphone, SquareDashedMousePointer, Tablet, Trash2, Users, X } from "lucide-react";
+import { api, mergeApi } from "@/lib/api";
+import { announceMerge } from "@/lib/realtime";
+import { noteOpenedExisting } from "@/lib/pages/opened";
+import { isState } from "@/lib/pages/kind";
+import type { PagesSupport } from "@/lib/db/adapter";
 import {
   FOLDER_NAME_MAX,
   buildTree,
@@ -33,7 +37,11 @@ import { FolderTile } from "./FolderTile";
 import { MembersDialog } from "./MembersDialog";
 import { MoveToFolderDialog, MoveToProjectDialog } from "./MoveDialog";
 import { PageTile } from "./PageTile";
-import { BottomDock, DeletePagesDialog, DragStack, SelectionBar } from "./SelectionBar";
+import { AutoPagesSwitch } from "./AutoPagesSwitch";
+import { MakeTabDialog, StatesNotice, type AdoptedPage } from "./States";
+import { BottomDock, DeletePagesDialog, DragStack, SelectionBar, type StatesChoice } from "./SelectionBar";
+import { MergeDialog, MergeDone, MergedPagesDialog, type MergeOutcome } from "./MergeDialog";
+import { MERGED_ELSEWHERE, MERGED_GONE } from "@/lib/pages/merged";
 import { bandSelect, clickSelect, folderKey, folderOfKey, forEachItem, forEachPage, intersects, itemsLabel, sameSet, type Box, type Modifiers, type Point } from "./selection";
 
 /** An open rubber band, kept in a ref: pointer moves and the auto-scroll loop update it without a render each. */
@@ -61,11 +69,14 @@ const SCROLL_STEP = 12;
 
 interface Loaded {
   project: Project & { role: Role };
+  features: PagesSupport;
+  adopted_states: string[];
   reviews: PublicReview[];
   folders: Folder[];
   counts: Record<string, OpenThreadCount>;
   members: ProjectMember[];
   invites: ProjectInvite[];
+  merged_count: number;
 }
 
 /** Pages and folders on their way somewhere: a drag, or the "Move to folder…" / delete dialogs. */
@@ -81,9 +92,12 @@ const CRUMBS_SHOWN = 4;
  * The project page. At the root it lists the top-level folders first, then
  * the pages that are in no folder; with `folderId` it shows that folder's
  * subfolders, then its pages (route /p/[id]/f/[fid], at any depth). Pages and
- * folders are created where you stand.
+ * folders are created where you stand. `mergeId` (?merge=<page>) opens the
+ * merge dialog for that page once the project has loaded; `mergedNote`
+ * (?merged=elsewhere|gone) is where a link to a merged page ended up when
+ * its comments can't be followed.
  */
-export function ProjectHome({ id, folderId }: { id: string; folderId?: string }) {
+export function ProjectHome({ id, folderId, mergeId, mergedNote }: { id: string; folderId?: string; mergeId?: string; mergedNote?: "elsewhere" | "gone" }) {
   const router = useRouter();
   const me = useMe();
   const [data, setData] = useState<Loaded | null>(null);
@@ -98,6 +112,14 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState("");
   const [newFolder, setNewFolder] = useState<string | null>(null);
+  const [switching, setSwitching] = useState(false);
+  // the frozen page "Make this a tab of…" was asked for
+  const [tabbing, setTabbing] = useState<PublicReview | null>(null);
+  // the page(s) "Merge…" was asked for, the notice after a merge, and the Merged pages list
+  const [merging, setMerging] = useState<PublicReview[] | null>(null);
+  const [mergeDone, setMergeDone] = useState<MergeOutcome | null>(null);
+  const [mergedOpen, setMergedOpen] = useState(false);
+  const [mergedInfo, setMergedInfo] = useState(mergedNote ? (mergedNote === "elsewhere" ? MERGED_ELSEWHERE : MERGED_GONE) : null);
   const fileRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const dragImage = useRef<HTMLDivElement>(null);
@@ -118,6 +140,9 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
   // a later change is stale when it lands (it would snap a just-moved page back).
   const version = useRef(0);
 
+  // ?merge=<page>: the first load opens the merge dialog for it, and the address loses the parameter so a reload doesn't reopen it
+  const askedMerge = useRef(false);
+  const droppedNote = useRef(false);
   const reload = useCallback(() => {
     const mine = ++version.current;
     api
@@ -126,9 +151,20 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
         if (mine !== version.current) return;
         setData(d);
         setName(d.project.name);
+        // the note shows once; a reload of the address shouldn't bring it back
+        if (mergedNote && !droppedNote.current) {
+          droppedNote.current = true;
+          router.replace(`/p/${id}`);
+        }
+        if (!mergeId || askedMerge.current) return;
+        askedMerge.current = true;
+        const r = d.reviews.find((x) => x.id === mergeId);
+        if (r && d.project.role !== "view" && d.features.merge) setMerging([r]);
+        else setError(r ? "You can't merge pages in this project." : "That page isn't in this project any more.");
+        router.replace(`/p/${id}`);
       })
       .catch((e) => setError((e as Error).message));
-  }, [id]);
+  }, [id, mergeId, mergedNote, router]);
   useEffect(reload, [reload]);
   // Something on this page failed: say so, and load again — the folder may be gone (deleted in
   // another tab or by someone else), and a fresh load takes you to the nearest folder still there.
@@ -144,10 +180,27 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
   const canEdit = role !== "view";
   const admin = role === "admin";
   const here = folderId ?? null;
+  const canMerge = canEdit && Boolean(data?.features.merge);
+  const mergedCount = folderId ? 0 : (data?.merged_count ?? 0);
 
   // the folder tree and everything the cards show about it, worked out once per load or change
   const derived = useMemo(() => {
-    const reviews = data?.reviews ?? [];
+    // Saved states show on their page's card, not as cards: with their page, wherever their own
+    // folder is, and their open threads count on its badges. One whose page isn't here stays a card.
+    const all = data?.reviews ?? [];
+    const here = new Set(all.map((r) => r.id));
+    const statesOf = new Map<string, PublicReview[]>();
+    const reviews: PublicReview[] = [];
+    for (const r of all) {
+      if (isState(r) && here.has(r.parent_review_id!)) statesOf.set(r.parent_review_id!, [...(statesOf.get(r.parent_review_id!) ?? []), r]);
+      else reviews.push(r);
+    }
+    const own = data?.counts ?? {};
+    const cardCounts: Record<string, OpenThreadCount> = { ...own };
+    for (const [pid, list] of statesOf) {
+      const c = list.reduce((sum, st) => ({ open: sum.open + (own[st.id]?.open ?? 0), dev: sum.dev + (own[st.id]?.dev ?? 0) }), { open: own[pid]?.open ?? 0, dev: own[pid]?.dev ?? 0 });
+      if (c.open || c.dev) cardCounts[pid] = c;
+    }
     const tree = buildTree(data?.folders ?? []);
     const pagesIn = new Map<string | null, PublicReview[]>();
     for (const r of reviews) {
@@ -158,7 +211,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
     }
     const pagesOf = (fid: string | null) => pagesIn.get(fid) ?? [];
     const contents = directContents(tree, reviews);
-    const counts = subtreeOpenThreads(tree, reviews, data?.counts ?? {});
+    const counts = subtreeOpenThreads(tree, reviews, cardCounts);
     // "updated" means the folder or anything in it — the folder row itself only changes on rename and move
     const latest = foldSubtrees(
       tree,
@@ -168,9 +221,15 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
     const pageTotals = foldSubtrees(tree, (fid) => pagesOf(fid).length, (a, b) => a + b);
     const thumbs: Record<string, string[]> = {};
     for (const fid of tree.byId.keys()) thumbs[fid] = previewPick(tree, fid, pagesOf, (p) => p.thumbnail_url);
-    return { tree, pagesOf, contents, counts, latest, pageTotals, thumbs };
+    return { tree, pagesOf, contents, counts, latest, pageTotals, thumbs, cards: reviews, statesOf, cardCounts };
   }, [data]);
   const { tree, pagesOf, contents } = derived;
+  // the pages that got tabs by adoption, for the one-time note
+  const adoptedPages = useMemo<AdoptedPage[]>(() => {
+    const adopted = new Set(data?.adopted_states ?? []);
+    const parents = new Set((data?.reviews ?? []).filter((r) => adopted.has(r.id)).map((r) => r.parent_review_id));
+    return derived.cards.filter((c) => parents.has(c.id)).map((c) => ({ title: c.title, states: derived.statesOf.get(c.id)?.length ?? 0, path: folderPath(tree, placeOf(tree, c.folder_id)) }));
+  }, [data, derived, tree]);
   const folder = folderId ? tree.byId.get(folderId) : undefined;
   const path = useMemo(() => folderPath(tree, here), [tree, here]);
   const parent = path.length > 1 ? path[path.length - 2] : null;
@@ -205,6 +264,9 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
   const pickedFolders = useMemo(() => subfolders.filter((f) => selected.has(folderKey(f.id))), [subfolders, selected]);
   const sel = useMemo(() => new Set(order.filter((k) => selected.has(k))), [order, selected]);
   const deletable = picked.filter((r) => admin || r.created_by_id === me?.id);
+  // (stable for the memoised cards)
+  const meId = me?.id;
+  const mayDeleteReview = useCallback((r: PublicReview) => admin || (Boolean(meId) && r.created_by_id === meId), [admin, meId]);
   const canMoveSelection = canMoveSomewhere(tree, here, pickedFolders);
   // The cards are memoised and get stable callbacks (a rubber band re-renders this
   // page on every pointer move); those callbacks read the current view from here.
@@ -226,7 +288,8 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
     setBusy(true);
     setError(null);
     try {
-      const { review } = await api.createReview({ project_id: id, folder_id: folderId, url: n, viewport });
+      const { review, existing } = await api.createReview({ project_id: id, folder_id: folderId, url: n, viewport });
+      if (existing) noteOpenedExisting(review.id);
       router.push(`/r/${review.id}`);
     } catch (err) {
       fail((err as Error).message);
@@ -327,13 +390,23 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
 
   /** Delete pages (already confirmed): gone from the grid at once, then the server's word. */
   const deletePages = useCallback(
-    async (reviewIds: string[]) => {
+    async (reviewIds: string[], states: StatesChoice = "keep") => {
       setNotice(null);
       version.current++;
       const ids = new Set(reviewIds);
-      setData((d) => (d ? { ...d, reviews: d.reviews.filter((x) => !ids.has(x.id)) } : d));
+      // their saved states: gone too when asked, else separate pages from now on (the reload shows them)
+      setData((d) =>
+        d
+          ? {
+              ...d,
+              reviews: d.reviews
+                .filter((x) => !ids.has(x.id) && !(states === "delete" && x.parent_review_id && ids.has(x.parent_review_id) && x.kind === "state"))
+                .map((x) => (x.kind === "state" && x.parent_review_id && ids.has(x.parent_review_id) ? { ...x, kind: null, parent_review_id: null } : x)),
+            }
+          : d,
+      );
       setSelected(new Set());
-      const failed = await forEachPage(reviewIds, (rid) => api.deleteReview(rid), "delete");
+      const failed = await forEachPage(reviewIds, (rid) => api.deleteReview(rid, states), "delete");
       if (failed) setNotice(failed);
       reload();
     },
@@ -386,6 +459,44 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
     setSelected(new Set());
     reload();
   }, [reload]);
+
+  /** Auto pages on or off for everyone (admins): shown at once, the server's word after. */
+  async function switchAutoPages(on: boolean) {
+    setSwitching(true);
+    version.current++;
+    setData((d) => (d ? { ...d, project: { ...d.project, auto_pages: on } } : d));
+    try {
+      await api.setAutoPages(id, on);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+    setSwitching(false);
+    reload();
+  }
+
+  const requestTab = useCallback((rid: string) => {
+    const r = view.current.data?.reviews.find((x) => x.id === rid);
+    if (r) setTabbing(r);
+  }, []);
+  const requestMerge = useCallback((rid: string) => {
+    const r = view.current.data?.reviews.find((x) => x.id === rid);
+    if (r) setMerging([r]);
+  }, []);
+
+  /** "Undo" on the notice after a merge: the merges go back, the last first. */
+  async function undoMerges(outcome: MergeOutcome) {
+    for (const m of [...outcome.merges].reverse()) {
+      try {
+        await mergeApi.undo(m.id);
+        void announceMerge({ source: m.source, target: outcome.target.id, undone: true });
+      } catch (err) {
+        setNotice((err as Error).message);
+        break;
+      }
+    }
+    setMergeDone(null);
+    reload();
+  }
 
   /** "Move to folder…" on one card: it alone, even when other cards are selected. */
   const requestMove = useCallback((key: string) => {
@@ -573,7 +684,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
 
   async function removeProject() {
     if (!data) return;
-    if (!confirm(`Delete the project "${data.project.name}" with all ${data.reviews.length} page(s)? This can't be undone.`)) return;
+    if (!confirm(`Delete the project "${data.project.name}" with all ${derived.cards.length} page(s)? This can't be undone.`)) return;
     try {
       await api.deleteProject(id);
       router.push("/");
@@ -704,6 +815,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
               </div>
               {/* on a phone the members pill goes under the title instead of squeezing it into a column of words */}
               <span aria-hidden className="basis-full sm:hidden" />
+              {data?.features.auto && <AutoPagesSwitch on={Boolean(data.project.auto_pages)} admin={admin} busy={switching} onChange={switchAutoPages} />}
               {data && (
                 <button
                   type="button"
@@ -794,6 +906,15 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
               </form>
             )}
             {error && <p className="mt-3 text-[13px] text-red-ink">{error}</p>}
+            {mergedInfo && (
+              <p role="status" data-testid="merged-note" className="mt-3 flex items-start gap-2 rounded-lg bg-panel px-3 py-2.5 text-[12.5px] leading-snug text-ink-2 hairline">
+                <span className="min-w-0 flex-1">{mergedInfo}</span>
+                <IconButton size="sm" aria-label="Dismiss" onClick={() => setMergedInfo(null)} className="-my-1 -mr-1 h-6 w-6 shrink-0">
+                  <X size={13} />
+                </IconButton>
+              </p>
+            )}
+            {data && <StatesNotice projectId={id} pages={adoptedPages} />}
           </section>
 
           <section className="mt-10">
@@ -872,7 +993,9 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
                   <PageTile
                     key={r.id}
                     r={r}
-                    counts={data.counts[r.id]}
+                    counts={derived.cardCounts[r.id]}
+                    states={derived.statesOf.get(r.id)}
+                    stateCounts={data.counts}
                     canMoveToFolder={canMoveSelectionOf(tree, here)}
                     canEdit={canEdit}
                     canDelete={admin || r.created_by_id === me?.id}
@@ -882,7 +1005,10 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
                     onMenu={tileMenu}
                     onDragStart={tileDragStart}
                     onRequestMove={requestMove}
+                    onRequestTab={canEdit && data.features.states && r.mode === "frozen" && !derived.statesOf.has(r.id) ? requestTab : undefined}
+                    onRequestMerge={canMerge && r.kind !== "state" ? requestMerge : undefined}
                     onDelete={deletePages}
+                    mayDelete={mayDeleteReview}
                     onChanged={reload}
                     onError={fail}
                   />
@@ -891,11 +1017,18 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
             )}
           </section>
 
-          {admin && !folderId && (
-            <section className="mt-16 border-t border-line pt-6">
-              <button type="button" onClick={removeProject} className="text-[12px] text-ink-3 hover:text-red">
-                Delete this project…
-              </button>
+          {(admin || mergedCount > 0) && !folderId && (
+            <section className="mt-16 flex flex-wrap gap-x-6 gap-y-2 border-t border-line pt-6">
+              {mergedCount > 0 && (
+                <button type="button" onClick={() => setMergedOpen(true)} className="text-[12px] text-ink-3 hover:text-ink">
+                  Merged pages ({mergedCount})
+                </button>
+              )}
+              {admin && (
+                <button type="button" onClick={removeProject} className="text-[12px] text-ink-3 hover:text-red">
+                  Delete this project…
+                </button>
+              )}
             </section>
           )}
           {canEdit && folder && (
@@ -908,6 +1041,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
         </div>
 
         <BottomDock notice={notice} onDismiss={() => setNotice(null)}>
+          {mergeDone && <MergeDone outcome={mergeDone} onUndo={() => void undoMerges(mergeDone)} onDismiss={() => setMergeDone(null)} />}
           {sel.size > 0 && (
             <SelectionBar
               folders={pickedFolders.length}
@@ -917,6 +1051,7 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
               canDelete={canDeleteSelection}
               onMoveToFolder={() => setMoving({ pages: picked, folders: pickedFolders })}
               onMoveToProject={() => setBulk("project")}
+              onMerge={canMerge && picked.length > 1 && pickedFolders.length === 0 ? () => setMerging(picked) : undefined}
               onDelete={deleteSelection}
               onClear={() => setSelected(new Set())}
             />
@@ -938,6 +1073,11 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
               {canEdit && pickedFolders.length === 0 && (
                 <MenuItem onSelect={() => setBulk("project")}>
                   <FolderInput size={13} /> Move {selLabel} to project…
+                </MenuItem>
+              )}
+              {canMerge && pickedFolders.length === 0 && picked.length > 1 && (
+                <MenuItem onSelect={() => setMerging(picked)}>
+                  <Merge size={13} /> Merge {selLabel}…
                 </MenuItem>
               )}
               {canDeleteSelection && (
@@ -991,8 +1131,36 @@ export function ProjectHome({ id, folderId }: { id: string; folderId?: string })
             onMove={(target) => moveItems({ pages: moving.pages.map((r) => r.id), folders: moving.folders.map((f) => f.id) }, target)}
           />
         )}
+        {data && tabbing && <MakeTabDialog page={tabbing} pages={derived.cards} onClose={() => setTabbing(null)} onDone={reload} onError={fail} />}
+        {data && merging && (
+          <MergeDialog
+            projectId={id}
+            sources={merging}
+            pages={data.reviews}
+            tree={tree}
+            onClose={() => setMerging(null)}
+            onMerged={(outcome) => {
+              setSelected(new Set());
+              setMergeDone(outcome);
+              reload();
+            }}
+          />
+        )}
+        {mergedOpen && (
+          <MergedPagesDialog
+            projectId={id}
+            onClose={() => setMergedOpen(false)}
+            onChanged={() => {
+              // the notice of a merge just undone or deleted here would offer what no longer exists
+              setMergeDone(null);
+              reload();
+            }}
+          />
+        )}
         {bulk === "project" && <MoveToProjectDialog reviews={picked} onClose={() => setBulk(null)} onMoved={afterBulkMove} onError={setNotice} />}
-        {bulk === "delete" && <DeletePagesDialog selected={picked.length} deletable={deletable} onClose={() => setBulk(null)} onDelete={deletePages} />}
+        {bulk === "delete" && (
+          <DeletePagesDialog selected={picked.length} deletable={deletable} statesOf={(pid) => derived.statesOf.get(pid)} mayDelete={mayDeleteReview} onClose={() => setBulk(null)} onDelete={deletePages} />
+        )}
         {data && deletingFolders && (
           <DeleteFolderDialog
             projectId={id}

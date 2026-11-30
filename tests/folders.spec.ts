@@ -161,8 +161,10 @@ test("folders: create, rename, move pages by dialog and by drag, open, delete â€
   await expect(folderTile).toContainText("2 pages");
   await expect(page.locator('[data-testid="page-tile"]')).toHaveCount(0);
   await expect(folderTile.locator("img")).toHaveCount(0); // no previews yet â€” nobody opened the pages
-  const after = await (await page.request.get(`/api/projects/${project.id}`)).json();
-  expect(after.reviews.map((r: { id: string; folder_id: string | null }) => [r.id, r.folder_id]).sort()).toEqual([[a.id, fid], [b.id, fid]].sort());
+  // the card moved at once; the server's word may land a moment later
+  await expect
+    .poll(async () => ((await (await page.request.get(`/api/projects/${project.id}`)).json()).reviews as { id: string; folder_id: string | null }[]).map((r) => [r.id, r.folder_id]).sort())
+    .toEqual([[a.id, fid], [b.id, fid]].sort());
 
   // inside the folder, move B back to the root through the dialog
   await page.goto(`/p/${project.id}/f/${fid}`);
@@ -186,7 +188,7 @@ test("folders: create, rename, move pages by dialog and by drag, open, delete â€
   await expect(page.locator('[data-testid="page-tile"]')).toHaveCount(1);
   await expect(projectCrumb).not.toHaveClass(/bg-blue-soft/);
   await expect(projectCrumb).not.toHaveAttribute("title", /Drop here/);
-  expect((await (await page.request.get(`/api/reviews/${inFolder.id}`)).json()).review.folder_id).toBeNull();
+  await expect.poll(async () => (await (await page.request.get(`/api/reviews/${inFolder.id}`)).json()).review.folder_id ?? null).toBeNull();
   // an empty folder says so
   const emptyFolder = ((await (await page.request.post(`/api/projects/${project.id}/folders`, { data: { name: "  Later  " } })).json()) as { folder: { id: string; name: string } }).folder;
   expect(emptyFolder.name).toBe("Later");
@@ -205,8 +207,9 @@ test("folders: create, rename, move pages by dialog and by drag, open, delete â€
   await expect(page.locator('[data-testid="folder-tile"]')).toHaveCount(1); // "Later" stays
   await expect(page.locator('[data-testid="page-tile"]')).toHaveCount(3);
   await expect(tileA).toBeVisible();
+  // the cards update at once; the server's word may land a moment later
+  await expect.poll(async () => (await (await page.request.get(`/api/reviews/${a.id}`)).json()).review.folder_id ?? null).toBeNull();
   const reviewA = await (await page.request.get(`/api/reviews/${a.id}`)).json();
-  expect(reviewA.review.folder_id).toBeNull();
   expect(reviewA.comments).toEqual(commentsBefore);
   expect((await page.request.get(`/p/${project.id}/f/${fid}`))?.status()).toBe(404);
 

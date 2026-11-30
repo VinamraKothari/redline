@@ -1,5 +1,36 @@
 import type { DeepDeleteScope, FolderTree } from "@/lib/folders";
-import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, OpenThreadCount, Profile, Project, ProjectInvite, ProjectMember, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
+import type { AdminUserRow, AuditEntry, Comment, Folder, GrantCode, OpenThreadCount, PageEvent, PageKeyRow, PageMerge, Profile, Project, ProjectInvite, ProjectMember, Review, Role, Shape, SiteSession, StoredSiteCookies, Subscription, TextEdit, UserSettings } from "@/lib/types";
+
+/** What migration 012 made possible, per part: Auto pages (keys, auto folders, the switch), saved states as tabs, and merging pages. */
+export interface PagesSupport {
+  auto: boolean;
+  states: boolean;
+  merge: boolean;
+}
+
+/**
+ * One merge, as the server asks for it after checking who may do it and
+ * that the two pages fit (lib/pages/merge.ts). The storage re-checks what can
+ * change meanwhile — both pages still there, neither archived nor a saved
+ * state — with both rows locked, and refuses with a MergeConflict.
+ */
+export interface MergeRequest {
+  id: string;
+  source: string;
+  target: string;
+  actorId: string;
+  includeDev: boolean;
+  /** lib/pages/key.ts#pageKey of the source's and the target's addresses (null for uploads) */
+  sourceKey: string | null;
+  targetKey: string | null;
+}
+
+/** What the storage found changed under a merge or an undo; the route answers 409 with the message lib/pages/merge.ts has for it. */
+export class MergeConflict extends Error {
+  constructor(public reason: "missing" | "archived" | "state" | "same" | "undone" | "not-archived" | "target-archived" | "not-set-up" | "busy") {
+    super(`merge refused: ${reason}`);
+  }
+}
 
 /**
  * Storage adapter. Two implementations:
@@ -49,8 +80,14 @@ export interface DbAdapter {
   getProject(id: string): Promise<Project | null>;
   updateProject(id: string, patch: Partial<Project>): Promise<Project | null>;
   deleteProject(id: string): Promise<void>;
+  /** `review_count`: the project's pages — not saved states (tabs) or archived (merged) pages */
   listProjectsFor(userId: string): Promise<(Project & { role: Role; review_count: number; preview_urls: string[] })[]>;
-  listReviews(projectId: string): Promise<Review[]>;
+  /**
+   * The project's pages, newest first, saved states included. Archived
+   * (merged) pages are left out unless `archived: true` — only what lists or
+   * undoes merges needs them.
+   */
+  listReviews(projectId: string, opts?: { archived?: boolean }): Promise<Review[]>;
   memberRole(projectId: string, userId: string): Promise<Role | null>;
   listMembers(projectId: string): Promise<ProjectMember[]>;
   setMember(projectId: string, userId: string, role: Role): Promise<void>;
@@ -69,6 +106,11 @@ export interface DbAdapter {
   /** every folder of the project, at any depth, ordered by position, then created_at */
   listFolders(projectId: string): Promise<Folder[]>;
   getFolder(id: string): Promise<Folder | null>;
+  /**
+   * A folder with an `auto_key` that another folder of the project already
+   * holds is not created: that folder comes back instead (the unique index
+   * of migration 012), so two pages arriving at once share one folder.
+   */
   createFolder(f: Folder): Promise<Folder>;
   /** a `parent_id` that would put the folder inside itself or a descendant is refused (throws) */
   updateFolder(id: string, patch: Partial<Folder>): Promise<Folder | null>;
@@ -96,7 +138,64 @@ export interface DbAdapter {
    */
   countOpenThreads(projectId: string): Promise<Record<string, OpenThreadCount>>;
 
+  /*
+   * Auto pages (migration 012). On Supabase, `pagesSupport` says whether the
+   * migration has run; nothing below is called before it has, except
+   * `releasePageKeys`, which then does nothing.
+   */
+  pagesSupport(): Promise<PagesSupport>;
+  listPageKeys(projectId: string): Promise<PageKeyRow[]>;
+  getPageKey(projectId: string, key: string): Promise<PageKeyRow | null>;
+  /** inserts the claim unless the key is taken, and returns whichever row owns the key afterwards */
+  claimPageKey(row: PageKeyRow): Promise<PageKeyRow>;
+  /** drops the review's claims in the project (only `key`'s, when given) — the page itself is untouched */
+  releasePageKeys(projectId: string, reviewId: string, key?: string): Promise<void>;
+  /**
+   * Gives an existing folder an auto key (a folder someone made by hand
+   * becomes the one Auto pages files into), unless it already has one; when
+   * another folder of the project holds the key, that one comes back.
+   */
+  setFolderAutoKey(projectId: string, folderId: string, autoKey: string): Promise<Folder | null>;
+  /**
+   * Makes a page a saved state of `parent` (kind "state") or a separate page
+   * again (parent null, kind back to what it was): those two columns and nothing else, not
+   * even `updated_at`. With `expect`, only while the row still has that kind
+   * and parent; null when it didn't (someone else got there first).
+   */
+  setReviewParent(id: string, parent: string | null, kind: Review["kind"], expect?: { kind: Review["kind"]; parent: string | null }): Promise<Review | null>;
+  /**
+   * Deletes a page this request created a moment earlier, before anyone saw
+   * it — the loser of two simultaneous creations of the same address — and
+   * only while nothing at all hangs off it (no comment, drawing, copy edit or
+   * read state). Returns whether it went.
+   */
+  discardEmptyReview(id: string): Promise<boolean>;
+  appendPageEvent(e: PageEvent): Promise<void>;
+  /**
+   * Merging pages (migration 012's `redline_merge_pages`): in one
+   * transaction, moves the source's comments (developer ones only with
+   * `includeDev`), drawings, copy edits (unless the target has the same
+   * block), saved states, address claims and read marks onto the target,
+   * archives the source (`archived_at`, `merged_into`), and records exactly
+   * what moved in `page_merges` and `page_events`. Nothing is deleted.
+   */
+  mergePages(req: MergeRequest): Promise<PageMerge>;
+  /**
+   * Undoes a merge (`redline_unmerge_pages`): the source is a page again and
+   * gets back exactly the logged rows still on the target, plus replies added
+   * since to its threads; anything else added to the target stays there.
+   */
+  unmergePages(mergeId: string, actorId: string): Promise<PageMerge>;
+  getMerge(id: string): Promise<PageMerge | null>;
+  /** the merges whose source is in the project and that weren't undone, newest first */
+  listMerges(projectId: string): Promise<PageMerge[]>;
+  /** how many of the project's pages are merged pages (archived), for the "Merged pages (n)" link */
+  countMergedPages(projectId: string): Promise<number>;
+  /** oldest first; only those of `reviewIds` when given */
+  listPageEvents(projectId: string, reviewIds?: string[]): Promise<PageEvent[]>;
+
   createReview(r: Review): Promise<Review>;
+  /** null only when there is no such page; a failed read throws */
   getReview(id: string): Promise<Review | null>;
   updateReview(id: string, patch: Partial<Review>): Promise<Review | null>;
   deleteReview(id: string): Promise<void>;

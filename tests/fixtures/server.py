@@ -38,6 +38,43 @@ build them:
   GET  /images/ui/icon.svg, /_next/static/chunks/fixture-{main,lazy}.js
                        the assets those pages use
 
+"Fixture House", a small shop for Auto pages (clean paths, no .html), each
+page titled "<Page> | Fixture House" with og:site_name "Fixture House" and
+the same mega menu:
+
+  GET  /               the home page (instead of http.server's listing of
+                       this directory — nothing used it); "/?anything" too
+  GET  /shop, /shop/rings/gold-ring, /shop/rings/silver-ring,
+       /education/diamonds, /about, /about/team, /p/12345,
+       /shop/cart-demo (a cart drawer a button opens, a card with a CSS
+       hover state — for saved states, ⇧P)
+  GET  /old-shop       302 → /shop (an address that moved)
+  GET  /boot           a page whose router moves its address to
+                       /collections/all on boot (history.replaceState, 300 ms
+                       after load); /collections/all is a page too
+  The menu also links to http://127.0.0.1:<port>/ — the same server under
+  another host name, i.e. another website as far as Redline is concerned.
+
+Single-page apps for Auto pages' following:
+
+  GET  /app, /app/orders, /app/orders/7
+                       one document whatever the route: buttons move between
+                       the routes with history.pushState (Back works with
+                       popstate), and the title follows 100 ms after each
+                       change ("Orders | Fixture App"); the "Acme Orders"
+                       header stays the same element on every route
+  GET  /hash           routes #/a and #/b (hash links), title per route
+  GET  /store, /store/rings
+                       a shop whose theme hides a mini-login form (with a
+                       password field) in every page's header
+  GET  /checkout       a long checkout page with a "create an account"
+                       password field far below the fold
+  GET  /members/orders, /members/settings
+                       a client-side guard: 150 ms after load the page moves
+                       its address to /login with history.replaceState and
+                       shows a sign-in form (what a single-page app's auth
+                       guard does)
+
 Usage: python3 server.py [port]   (default 3999)
 """
 import json
@@ -103,6 +140,142 @@ def asset_page(heading, self_path=None, next_app=False):
             else ""
         )
         + "</script>"
+    )
+
+
+HOUSE = "Fixture House"
+# path → (page name, heading, body)
+HOUSE_PAGES = {
+    "/": (None, "Fine jewellery, made to last", "<p>Rings, necklaces and the stories behind the stones.</p>"),
+    "/shop": ("Shop", "Shop", "<p>Everything we make, by collection.</p>"),
+    "/shop/rings/gold-ring": ("Gold Ring", "Gold ring", '<p class="price">€ 420</p><p>18k yellow gold, hand-finished.</p><button type="button">Add to bag</button>'),
+    "/shop/rings/silver-ring": ("Silver Ring", "Silver ring", '<p class="price">€ 120</p><p>Sterling silver, brushed.</p><button type="button">Add to bag</button>'),
+    "/education/diamonds": ("Diamonds", "Diamonds", "<p>Cut, colour, clarity and carat, explained.</p>"),
+    "/about": ("About", "About us", '<p>A family workshop since 1921.</p><p><a id="team-new-tab" href="/about/team" target="_blank">Meet the team</a></p>'),
+    "/about/team": ("Team", "Our team", "<p>Twelve goldsmiths and one very patient bookkeeper.</p>"),
+    "/p/12345": ("Order 12345", "Order 12345", "<p>Thank you — your order is on its way.</p>"),
+    # saved states (tabs): a drawer a button opens, a card with a CSS hover state
+    "/shop/cart-demo": (
+        "Cart demo",
+        "Cart demo",
+        "<style>"
+        ".product-card{display:block;width:240px;padding:16px;margin:24px 0;border:2px solid #e3e0d8;border-radius:10px;color:inherit;text-decoration:none}"
+        ".product-card .quick{display:none;margin-top:8px;color:#b4232a;font-weight:600}"
+        ".product-card:hover{border-color:#b4232a;background:#fbeeee}.product-card:hover .quick{display:block}"
+        ".cart-drawer{position:fixed;top:0;right:0;bottom:0;width:320px;padding:24px;background:#fff;box-shadow:-8px 0 24px rgba(0,0,0,.18);display:none}"
+        ".cart-drawer.open{display:block}"
+        "</style>"
+        '<button id="open-cart" type="button">Open cart</button>'
+        '<a class="product-card" id="gold-card" href="/shop/rings/gold-ring" aria-label="Gold ring card"><strong>Gold ring</strong><br>€ 420<span class="quick">Quick view</span></a>'
+        '<div class="cart-drawer" id="cart" role="dialog" aria-label="Cart"><h2>Your cart</h2><p>Gold ring — € 420</p>'
+        '<button id="close-cart" type="button">Close</button> <a id="cart-checkout" href="/shop">Keep shopping</a></div>'
+        "<script>"
+        'document.getElementById("open-cart").onclick=function(){document.getElementById("cart").classList.add("open")};'
+        'document.getElementById("close-cart").onclick=function(){document.getElementById("cart").classList.remove("open")};'
+        "</script>",
+    ),
+}
+
+
+APP_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fixture App</title>
+<meta property="og:site_name" content="Fixture App">
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;color:#1c1b18}header{padding:16px 48px;border-bottom:1px solid #e3e0d8}
+nav{display:flex;gap:12px;padding:12px 48px}main{padding:32px 48px}button{font:inherit;padding:6px 12px}</style></head><body>
+<header><p id="brand">Acme Orders keeps every order in one place.</p></header>
+<nav><button id="go-home" type="button">Dashboard</button><button id="go-orders" type="button">Orders</button><button id="go-order7" type="button">Order 7</button></nav>
+<main><h1 id="view"></h1><p id="body"></p></main>
+<script>
+  var routes = {
+    "/app": ["Dashboard", "Everything at a glance."],
+    "/app/orders": ["Orders", "All orders, newest first."],
+    "/app/orders/7": ["Order 7", "Two gold rings, shipped Tuesday."]
+  };
+  function render() {
+    var r = routes[location.pathname.replace(/\/$/, "")] || ["Not found", ""];
+    document.getElementById("view").textContent = r[0];
+    document.getElementById("body").textContent = r[1];
+    // like a client router: the title follows a moment later
+    setTimeout(function () { document.title = r[0] + " | Fixture App"; }, 100);
+  }
+  function go(path) { history.pushState({}, "", path); render(); }
+  document.getElementById("go-home").onclick = function () { go("/app"); };
+  document.getElementById("go-orders").onclick = function () { go("/app/orders"); };
+  document.getElementById("go-order7").onclick = function () { go("/app/orders/7"); };
+  window.addEventListener("popstate", render);
+  render();
+</script></body></html>"""
+
+HASH_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Hash app</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:48px;color:#1c1b18}</style></head><body>
+<nav><a id="to-a" href="#/a">Screen A</a> · <a id="to-b" href="#/b">Screen B</a></nav><h1 id="view">Start</h1>
+<script>
+  function render() {
+    var r = location.hash.replace(/^#!?/, "") || "/";
+    var name = r === "/a" ? "Screen A" : r === "/b" ? "Screen B" : "Start";
+    document.getElementById("view").textContent = name;
+    document.title = name + " | Hash app";
+  }
+  window.addEventListener("hashchange", render);
+  render();
+</script></body></html>"""
+
+GUARD_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{name} | Members</title></head>
+<body style="font:16px/1.5 system-ui,sans-serif;margin:0;padding:48px"><h1>{name}</h1><p>Only for members.</p>
+<script>setTimeout(function () {{
+  history.replaceState(null, "", "/login");
+  document.querySelector("h1").textContent = "Sign in";
+  document.title = "Sign in | Members";
+  document.body.insertAdjacentHTML("beforeend", '<form><input name="email"><input type="password" name="password"></form>');
+}}, 150);</script></body></html>"""
+
+STORE_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{name} | Store</title></head>
+<body style="font:16px/1.5 system-ui,sans-serif;margin:0">
+<header style="padding:16px 48px"><a href="/store">Store</a> <a id="to-rings" href="/store/rings">Rings</a>
+<div class="mini-login" style="display:none"><form><input name="email"><input type="password" name="password"><button>Log in</button></form></div></header>
+<main style="padding:48px"><h1>{name}</h1><p>Products, by collection.</p><form><input name="q" placeholder="Search"></form></main></body></html>"""
+
+CHECKOUT_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Checkout | Store</title></head>
+<body style="font:16px/1.5 system-ui,sans-serif;margin:0;padding:48px"><h1>Checkout</h1>
+<form><label>Address <input name="address"></label><div style="height:1400px">Your order</div>
+<label>Create an account (optional) <input type="password" name="password"></label><button>Pay</button></form></body></html>"""
+
+BOOT_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>All jewellery | Fixture House</title>
+<meta property="og:site_name" content="Fixture House"></head><body style="font:16px/1.5 system-ui,sans-serif;margin:0;padding:48px">
+<h1>All jewellery</h1><p>Rings, necklaces and earrings — the listing a shop shows on this page.</p>
+<script>setTimeout(function () { history.replaceState(null, "", "/collections/all"); }, 300);</script>
+</body></html>"""
+
+
+def house_page(path, port):
+    """A page of the Fixture House shop: head with og:site_name, the mega menu, the content."""
+    name, heading, body = HOUSE_PAGES[path]
+    title = f"{name} | {HOUSE}" if name else HOUSE
+    menu = (
+        '<nav class="mega"><a class="brand" href="/">Fixture House</a><ul>'
+        '<li class="has-panel"><a href="/shop">Shop</a><div class="panel">'
+        '<div><h4>Rings</h4><a href="/shop/rings/gold-ring">Gold ring</a><a href="/shop/rings/silver-ring">Silver ring</a></div>'
+        '<div><h4>Learn</h4><a href="/education/diamonds">Diamonds</a></div>'
+        '<div><h4>More</h4><a href="/old-shop">The old shop</a><a href="/p/12345">Your order</a></div>'
+        "</div></li>"
+        '<li><a href="/education/diamonds">Education</a></li>'
+        '<li class="has-panel"><a href="/about">About</a><div class="panel"><div><a href="/about/team">Team</a></div></div></li>'
+        f'<li><a id="other-site" href="http://127.0.0.1:{port}/">Our other site</a></li>'
+        "</ul></nav>"
+    )
+    style = (
+        "<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;color:#1c1b18}"
+        ".mega{display:flex;gap:32px;align-items:center;padding:16px 48px;border-bottom:1px solid #e3e0d8}"
+        ".mega ul{display:flex;gap:24px;list-style:none;margin:0;padding:0}.mega a{color:inherit;text-decoration:none}"
+        ".brand{font-weight:700}.has-panel{position:relative}"
+        ".panel{display:none;position:absolute;left:0;top:100%;gap:32px;padding:16px 24px;background:#fff;box-shadow:0 8px 24px rgba(0,0,0,.12)}"
+        ".has-panel:hover .panel,.has-panel:focus-within .panel{display:flex}.panel div{display:grid;gap:6px;min-width:120px}"
+        ".panel h4{margin:0;font-size:12px;text-transform:uppercase;color:#9a958a}main{padding:48px}</style>"
+    )
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f"<title>{title}</title>"
+        f'<meta property="og:site_name" content="{HOUSE}">'
+        f"{style}</head><body>{menu}<main><h1>{heading}</h1>{body}</main></body></html>"
     )
 
 
@@ -190,6 +363,32 @@ class Handler(SimpleHTTPRequestHandler):
     # ── routes ────────────────────────────────────────────────────────────
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path in HOUSE_PAGES:
+            given = (self.headers.get("Host") or "").rpartition(":")[2]
+            port = given if given.isdigit() else str(self.server.server_address[1])
+            data = house_page(path, port).encode()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/old-shop":
+            return self.redirect("/shop")
+        if path.rstrip("/") in ("/app", "/app/orders", "/app/orders/7"):
+            return self.send_bytes(APP_PAGE.encode(), "text/html; charset=utf-8")
+        if path in ("/store", "/store/rings"):
+            return self.send_bytes(STORE_PAGE.format(name="Rings" if path.endswith("rings") else "Store").encode(), "text/html; charset=utf-8")
+        if path == "/checkout":
+            return self.send_bytes(CHECKOUT_PAGE.encode(), "text/html; charset=utf-8")
+        if path in ("/members/orders", "/members/settings"):
+            name = "Orders" if path.endswith("orders") else "Settings"
+            return self.send_bytes(GUARD_PAGE.format(name=name).encode(), "text/html; charset=utf-8")
+        if path == "/hash":
+            return self.send_bytes(HASH_PAGE.encode(), "text/html; charset=utf-8")
+        if path in ("/boot", "/collections/all"):
+            return self.send_bytes(BOOT_PAGE.encode(), "text/html; charset=utf-8")
         if path == "/account":
             if not self.signed_in():
                 return self.redirect("/login?next=/account")

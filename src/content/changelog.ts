@@ -14,6 +14,18 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    date: "2026-11-30",
+    title: "Auto pages: browse a whole site, review every page",
+    tag: "new",
+    items: [
+      "Turn on Auto pages for a project (admins, next to Members) and just browse the site in Redline: the first comment, drawing or copy change on a page adds it to the project, filed in folders that follow the site's addresses. Pages you only look at aren't added.",
+      "Every page of a site exists once per project. Opening an address the project already has — by browsing, from the page switcher or by pasting it — shows its existing page with all its comments, even when the address has a slash, a query or a different spelling.",
+      "Save a state as a tab: open the cart drawer, a dialog or hover a card, press ⇧P, and it's kept as a tab of the page for everyone, named for what's on screen (“Cart open”). Pick “Page” to go back to the live page exactly as you left it. Saved states from before now live as tabs too — nothing was deleted.",
+      "Two pages that are really the same one can be merged: everything on them moves to the page that stays, and the merge can be undone from Merged pages.",
+      "Exports and the agent API know about tabs: the Jira CSV and Markdown can include a page's saved states, and deleting a page asks whether to keep its tabs as separate pages or delete them too.",
+    ],
+  },
+  {
     date: "2026-11-29",
     title: "Folders inside folders",
     tag: "new",

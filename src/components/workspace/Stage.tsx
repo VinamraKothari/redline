@@ -2,14 +2,36 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, ExternalLink, KeyRound, Minimize2, MessageCircle, MessageCircleOff, MousePointerClick } from "lucide-react";
-import { useStore } from "@/lib/store";
+import { ArrowLeft, ExternalLink, KeyRound, Minimize2, MessageCircle, MessageCircleOff, MousePointerClick, Snowflake, Sun } from "lucide-react";
+import { isPending, useStore } from "@/lib/store";
 import { frame } from "@/lib/frame/controller";
 import { VIEWPORTS } from "@/lib/types";
 import { api } from "@/lib/api";
+import { openReviewed } from "@/lib/pages/open-reviewed";
+import { pageKey } from "@/lib/pages/key";
+import { pageTitle } from "@/lib/pages/title";
+import { resolvePage } from "@/lib/pages/resolve";
+import {
+  backToLive,
+  backToSite,
+  loadingHost,
+  navigateFrame,
+  notePage,
+  onDocument,
+  onFrameReady,
+  onLocation,
+  onTitle,
+  reloadEscaped,
+  reloadFrame,
+  reloadStatic,
+  rememberSiteForBack,
+  samePage,
+  showFrozen,
+} from "@/lib/pages/session";
 import { cn, hostOf } from "@/lib/util";
 import { captureThumbnail, STALE_MS } from "@/lib/thumbnail";
-import { RealtimeContext } from "./Workspace";
+import { isSignInScreen } from "@/lib/frame/signin";
+import { RealtimeContext } from "@/lib/realtime";
 import { InspectLayer } from "./layers/InspectLayer";
 import { CommentLayer } from "./layers/CommentLayer";
 import { DrawLayer } from "./layers/DrawLayer";
@@ -17,34 +39,6 @@ import { CursorLayer } from "./layers/CursorLayer";
 import { CaptureLayer } from "./layers/CaptureLayer";
 import { TextLayer } from "./layers/TextLayer";
 import { Button, IconButton, Tip } from "@/components/ui/primitives";
-
-/** iframe src for a live page; `scripts=false` asks the proxy for a static render */
-export function proxySrc(url: string, scripts: boolean): string {
-  return `/api/proxy?url=${encodeURIComponent(url)}${scripts ? "" : "&js=0"}`;
-}
-
-/**
- * iframe src for a frozen or uploaded page. The stored copy is cached for a
- * minute (private, max-age=60) and the review's id never changes, so the
- * URL carries the snapshot it shows: freezing again (or a teammate's
- * refreeze) loads the new copy, not the cached one.
- */
-export function snapshotSrc(review: { id: string; snapshot_path: string | null; updated_at: string }): string {
-  return `/api/snapshot/${review.id}?v=${encodeURIComponent(review.snapshot_path || review.updated_at)}`;
-}
-
-/** the same page: origin and path — a login sends people back with `?from=login`, a hash or a trailing slash */
-function samePage(a: string, b: string): boolean {
-  const norm = (u: string) => {
-    try {
-      const x = new URL(u);
-      return x.origin + x.pathname.replace(/\/$/, "");
-    } catch {
-      return u;
-    }
-  };
-  return norm(a) === norm(b);
-}
 
 /** "host/path" for the banner — the path is what tells /account from /login */
 function placeOf(url: string): string {
@@ -76,16 +70,24 @@ export function Stage() {
   const navigatedAway = useStore((s) => s.navigatedAway);
   const loginPage = useStore((s) => s.loginPage);
   const showComments = useStore((s) => s.showComments);
-  const scripts = useStore((s) => s.scripts);
   const hoverLocked = useStore((s) => s.hoverLocked);
+  const target = useStore((s) => s.frameTarget);
+  const tabFrame = useStore((s) => s.tabFrame);
+  const autoPages = useStore((s) => s.autoPages);
+  const autoStop = useStore((s) => s.autoStop);
+  const frozenFrom = useStore((s) => s.frozenFrom);
+  const home = useStore((s) => s.home);
+  const index = useStore((s) => s.pageIndex);
+  const draftAway = useStore((s) => Boolean(s.draft?.dirty) && s.autoPages);
+  const frameOwner = useStore((s) => s.frameOwner);
   const set = useStore((s) => s.set);
 
   const stageRef = useRef<HTMLDivElement>(null);
-  const iframeRef = useRef<HTMLIFrameElement>(null);
   /** where the document now in the frame came from (the bridge's first message) */
   const landed = useRef<{ url: string; finalUrl: string } | null>(null);
+  /** the page on screen when the frame's document finished loading: the document is that page's */
+  const readyFor = useRef<string | null>(null);
   const [canvas, setCanvas] = useState({ w: 0, h: 0 });
-  const [reloadKey, setReloadKey] = useState(0);
 
   // canvas size — callback ref + ResizeObserver so it works whenever the
   // element mounts (the review arrives after first render)
@@ -117,117 +119,134 @@ export function Stage() {
     if (fitZoom && Math.abs(zoomStore - fit) > 0.0001) set({ zoom: fit });
   }, [fitZoom, fit, zoomStore, set]);
 
-  // iframe wiring — a callback ref, because the iframe mounts only once the
-  // review is in the store (an effect keyed on mount would miss it).
-  const iframeCb = useCallback(
-    (el: HTMLIFrameElement | null) => {
-      iframeRef.current = el;
-      const f = frame();
-      if (!el) {
-        f.detach();
+  // iframe wiring — a callback ref: each load mounts a fresh iframe (see FrameController.load)
+  // Two frames: the live one, and a saved state's copy over it while a tab is shown (tabFrame). The
+  // frame controller works on the one shown; the live one keeps its document while hidden.
+  const escapedAt = useRef(0);
+  const wire = useCallback((el: HTMLIFrameElement) => {
+    const f = frame();
+    f.attach(el);
+    f.onNavigate = navigateFrame;
+    f.onDocument = (url, finalUrl, alreadyLoaded) => {
+      landed.current = { url, finalUrl };
+      onDocument(url, finalUrl, alreadyLoaded);
+    };
+    f.onLocation = onLocation;
+    f.onTitle = onTitle;
+    // A browser without the Navigation API let the page leave for its real
+    // origin after signing in; bring the review back (once — if the page
+    // keeps leaving, a reload loop would help nobody).
+    f.onEscaped = () => {
+      const st = useStore.getState();
+      if (!st.review || Date.now() - escapedAt.current < 10_000) {
+        st.set({ frameReady: false, frameError: "The page left Redline and could not be brought back." });
         return;
       }
-      f.attach(el);
-      f.onNavigate = (url, newTab) => {
-        if (newTab) {
-          window.open(url, "_blank", "noopener");
-          return;
-        }
-        set({ navigatedAway: url, frameReady: false, hover: null, selected: null, measureTarget: null, draft: null });
-        el.src = proxySrc(url, useStore.getState().scripts);
-      };
-      // The frame moved on its own (a submitted form, a redirect after a
-      // login): keep the banner honest. Landing back on the reviewed page —
-      // the usual end of a login — brings the comments back.
-      f.onDocument = (url, finalUrl, alreadyLoaded) => {
-        landed.current = { url, finalUrl };
-        const st = useStore.getState();
-        const home = st.review?.url;
-        if (!home) return;
-        // a new document is starting: whatever pointed into the old one is
-        // stale until it has loaded — unless this hello is late, from the
-        // document that has loaded already (nothing would mark it ready again)
-        if (st.frameReady && !alreadyLoaded) st.set({ frameReady: false, hover: null, selected: null, measureTarget: null });
-        if (samePage(url, home) || samePage(finalUrl, home)) {
-          if (st.navigatedAway) st.set({ navigatedAway: null });
-          return;
-        }
-        if (st.navigatedAway && (samePage(st.navigatedAway, url) || samePage(st.navigatedAway, finalUrl))) return;
-        st.set({ navigatedAway: finalUrl || url, draft: null });
-      };
-      // A browser without the Navigation API let the page leave for its real
-      // origin after signing in; bring the review back (once — if the page
-      // keeps leaving, a reload loop would help nobody).
-      let escapedAt = 0;
-      f.onEscaped = () => {
-        const st = useStore.getState();
-        if (!st.review || Date.now() - escapedAt < 10_000) {
-          st.set({ frameReady: false, frameError: "The page left Redline and could not be brought back." });
-          return;
-        }
-        escapedAt = Date.now();
-        st.set({ navigatedAway: null, frameReady: false, frameError: null, hover: null, selected: null, measureTarget: null, draft: null });
-        st.toast("The page left Redline after signing in — reloaded it here.");
-        el.src = proxySrc(st.review.url, st.scripts);
-      };
-      f.onCrashed = (reason) => {
-        const st = useStore.getState();
-        if (!st.scripts) return; // already static — nothing more to do
-        const host = hostOf(st.navigatedAway || st.review?.url || "");
-        st.set({ scripts: false, frameReady: false, frameError: null, hover: null, selected: null, measureTarget: null });
-        st.toast(
-          `${host}'s own scripts crashed inside the reviewer (${reason === "next-error" ? "Next.js error screen" : "page replaced"}) — showing the static render instead.`,
-        );
-        // The main page reloads through the src prop; an in-frame navigation
-        // has to be re-requested explicitly.
-        if (st.navigatedAway) el.src = proxySrc(st.navigatedAway, false);
-      };
+      escapedAt.current = Date.now();
+      st.set({ draft: null });
+      st.toast("The page left Redline after signing in — reloaded it here.");
+      reloadEscaped();
+    };
+    f.onCrashed = (reason) => {
+      const st = useStore.getState();
+      if (!st.scripts) return; // already static — nothing more to do
+      const host = hostOf(st.navigatedAway || st.siteUrl || st.review?.url || "");
+      st.toast(
+        `${host}'s own scripts crashed inside the reviewer (${reason === "next-error" ? "Next.js error screen" : "page replaced"}) — showing the static render instead.`,
+      );
+      reloadStatic();
+    };
+  }, []);
+  const liveEl = useRef<HTMLIFrameElement | null>(null);
+  const liveCb = useCallback(
+    (el: HTMLIFrameElement | null) => {
+      liveEl.current = el;
+      const tabShown = Boolean(useStore.getState().tabFrame);
+      if (!el) {
+        if (!tabShown) frame().detach();
+        return;
+      }
+      if (!tabShown) wire(el);
     },
-    [set],
+    [wire],
+  );
+  const tabCb = useCallback(
+    (el: HTMLIFrameElement | null) => {
+      if (el) return wire(el);
+      // the tab closed: the live frame again (re-attaching a loaded document marks it ready as it is) —
+      // unless another tab's copy replaces this one
+      if (useStore.getState().tabFrame) return;
+      if (liveEl.current) wire(liveEl.current);
+      else frame().detach();
+    },
+    [wire],
   );
 
   useEffect(() => {
-    const reload = () => {
-      set({ frameReady: false, frameError: null, navigatedAway: null, hover: null, selected: null, measureTarget: null });
-      setReloadKey((k) => k + 1);
-    };
-    window.addEventListener("redline:reload", reload);
-    return () => window.removeEventListener("redline:reload", reload);
-  }, [set]);
+    window.addEventListener("redline:reload", reloadFrame);
+    return () => window.removeEventListener("redline:reload", reloadFrame);
+  }, []);
 
-  // ask the server for a preview (rendered off the reviewer's tab) when missing or stale
+  // ask the server for a preview (rendered off the reviewer's tab) when missing or stale — for the
+  // page the workspace was opened for; a page reached by browsing gets one when it is added
   useEffect(() => {
-    if (!review) return;
+    if (!review || review.id !== home?.id) return;
     // a recent `thumbnail_at` without a URL is a capture the server skipped (sign-in form) — not yet
     const fresh = review.thumbnail_at && Date.now() - new Date(review.thumbnail_at).getTime() < STALE_MS;
     if (fresh) return;
     captureThumbnail(review.id).catch(() => {});
     // only once per page load
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [review?.id]);
+  }, [home?.id]);
+
+  // the document finished loading: Auto pages settles redirects and names a page it hasn't added yet
+  useEffect(() => {
+    if (!frameReady) {
+      readyFor.current = null;
+      return;
+    }
+    readyFor.current = useStore.getState().review?.id ?? null;
+    onFrameReady();
+  }, [frameReady]);
 
   // The site answered the reviewed page with its sign-in form instead (a
   // redirect to /login): say so, or the first click on the password field
   // drops a comment pin. A review *of* a login page is not that.
   useEffect(() => {
-    if (!frameReady || !review) return;
+    // with Auto pages the page session decides (a sign-in form is never a page of its own)
+    if (!frameReady || !review || autoPages) return;
     const doc = frame().doc;
     const l = landed.current;
     // the reviewed page was asked for and a login form on another path came back
-    const isLogin = Boolean(l && !navigatedAway && samePage(l.url, review.url) && !samePage(l.finalUrl, review.url) && doc?.querySelector('input[type="password"]'));
+    const isLogin = Boolean(l && !navigatedAway && samePage(l.url, review.url) && !samePage(l.finalUrl, review.url) && isSignInScreen(doc));
     if (isLogin !== useStore.getState().loginPage) set({ loginPage: isLogin });
-  }, [frameReady, review, navigatedAway, set]);
+  }, [frameReady, review, navigatedAway, autoPages, set]);
 
-  // set page title into the review after load — unless what loaded is the
+  // Name the page after the site once it has loaded, the way Auto pages names
+  // the pages it adds ("Gold Ring | Fixture House" is "Gold Ring") — while it
+  // still has the name it got from its address. Not when what loaded is the
   // site's login form standing in for the page (a review of /account must
-  // not be called "Sign in" forever)
+  // not be called "Sign in" forever), nor for a page the frame only moved to
+  // inside the same document (its title may still be the previous page's).
   useEffect(() => {
-    if (!frameReady || !review || navigatedAway) return;
+    if (!frameReady || !review || navigatedAway || isPending(review) || readyFor.current !== review.id) return;
+    const st = useStore.getState();
+    if (st.autoPages && st.frameOwner !== review.id) return;
     const doc = frame().doc;
-    const t = doc?.title?.trim();
-    if (doc?.querySelector('input[type="password"]')) return;
-    if (t && t !== review.title && (review.title === hostOf(review.url) || review.mode === "upload")) {
-      api.patchReview(review.id, { title: t }).then(({ review: r }) => set({ review: r })).catch(() => {});
+    const raw = doc?.title?.trim();
+    if (!raw || isSignInScreen(doc)) return;
+    if (review.title !== hostOf(review.url) && review.mode !== "upload") return;
+    const meta = (p: string) => doc?.querySelector<HTMLMetaElement>(`meta[property="${p}"]`)?.content ?? null;
+    const t = review.mode === "upload" ? raw : pageTitle({ docTitle: raw, ogSiteName: meta("og:site_name"), ogTitle: meta("og:title"), h1: doc?.querySelector("h1")?.textContent ?? null, url: review.url });
+    if (t && t !== review.title) {
+      const id = review.id;
+      api
+        .patchReview(id, { title: t })
+        .then(({ review: r }) => {
+          notePage(r);
+          if (useStore.getState().review?.id === id) set({ review: r });
+        })
+        .catch(() => {});
     }
   }, [frameReady, review, navigatedAway, set]);
 
@@ -289,18 +308,22 @@ export function Stage() {
 
   if (!review) return <div className="flex-1 canvas-grid" />;
 
-  const src = review.mode === "live" ? proxySrc(review.url, scripts) : snapshotSrc(review);
-
   async function reviewThisPage() {
     if (!navigatedAway) return;
     try {
       if (!review?.project_id) return;
-      const { review: r } = await api.createReview({ project_id: review.project_id, url: navigatedAway, viewport });
-      router.push(`/r/${r.id}`);
+      const { review: r, existing } = await api.createReview({ project_id: review.project_id, url: navigatedAway, viewport });
+      openReviewed(router, r.id, existing, review.id);
     } catch (e) {
       useStore.getState().toast((e as Error).message, "error");
     }
   }
+
+  // Auto pages off: the project may already have the page the frame went to — open that one
+  const away = !autoPages && navigatedAway && index ? resolvePage(index, pageKey(navigatedAway)) : null;
+  const existingAway = away && away.id !== review.id ? away : null;
+  // with Auto pages, only while the frame is the page's document (see store.frameOwner)
+  const layersOn = frameReady && !navigatedAway && (!autoPages || frameOwner === review.id);
 
   return (
     <div
@@ -326,25 +349,49 @@ export function Stage() {
             className="absolute left-0 top-0 origin-top-left"
             style={{ width: viewport, height: stageH, transform: `scale(${zoom})` }}
           >
-            <iframe
-              key={reloadKey}
-              ref={iframeCb}
-              title="Page under review"
-              src={src}
-              sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-pointer-lock"
-              className="block h-full w-full border-0 bg-white"
-              style={{ width: viewport, height: stageH }}
-            />
+            {/* The live site, or a frozen copy. Keyed by load: a context switch (Auto pages) never touches it.
+                A second frame for a saved state's copy can sit beside it, keyed the same way. */}
+            {target && (
+              <iframe
+                key={target.n}
+                ref={liveCb}
+                // hidden behind a tab: still loaded (scroll, an open drawer, a login), never reloaded for the tab
+                title={tabFrame ? "Live page (behind the saved state)" : "Page under review"}
+                aria-hidden={tabFrame ? true : undefined}
+                tabIndex={tabFrame ? -1 : undefined}
+                src={target.src}
+                sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-pointer-lock"
+                className={cn("block h-full w-full border-0 bg-white", tabFrame && "pointer-events-none invisible absolute left-0 top-0")}
+                style={{ width: viewport, height: stageH }}
+              />
+            )}
+            {tabFrame && (
+              <iframe
+                key={`tab-${tabFrame.n}`}
+                ref={tabCb}
+                title="Page under review"
+                src={tabFrame.src}
+                sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-pointer-lock"
+                className="block h-full w-full border-0 bg-white"
+                style={{ width: viewport, height: stageH }}
+              />
+            )}
 
             {/* overlays, in page coordinates */}
-            {frameReady && !navigatedAway && (
+            {layersOn && (
               <>
                 {/* "hide markup" hides drawings too — unless you're drawing right now */}
                 {(showComments || mode === "draw") && <DrawLayer geom={geom} />}
                 <InspectLayer />
                 {/* the Text tool: like Browse, the page itself gets the pointer (to place the caret); the layer only draws */}
                 <TextLayer geom={geom} />
-                {showComments && <CommentLayer geom={geom} />}
+              </>
+            )}
+            {/* in a slot of its own: a comment being written when the site moves on keeps its composer
+                (only the composer, while the frame is elsewhere) and is saved to the page it was started on */}
+            {(layersOn ? showComments : draftAway) && <CommentLayer geom={geom} draftOnly={!layersOn} />}
+            {layersOn && (
+              <>
                 <CursorLayer />
                 <CaptureLayer geom={geom} />
               </>
@@ -357,7 +404,7 @@ export function Stage() {
                 </div>
                 <style>{`@keyframes loading{0%{transform:translateX(-100%)}100%{transform:translateX(400%)}}`}</style>
                 <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 text-[13px] text-ink-3">
-                  Loading {navigatedAway ? hostOf(navigatedAway) : hostOf(review.url)}…
+                  Loading {loadingHost()}…
                 </div>
               </div>
             )}
@@ -365,9 +412,9 @@ export function Stage() {
         </div>
       </div>
 
-      {/* banners (stacked so they never overlap) */}
-      {(navigatedAway || frameError || hoverLocked || loginPage) && (
-        <div className="fixed left-1/2 top-16 z-30 flex -translate-x-1/2 flex-col items-center gap-2">
+      {/* banners (stacked so they never overlap; above the phone panel, z-30, whose buttons it would otherwise cover) */}
+      {(navigatedAway || frameError || hoverLocked || loginPage || (frozenFrom && review.mode === "frozen")) && (
+        <div className="fixed left-1/2 top-16 z-40 flex -translate-x-1/2 flex-col items-center gap-2">
           {loginPage && frameReady && (
             <div className="flex w-[calc(100vw-32px)] items-center gap-3 rounded-lg glass px-3 py-2 text-[12.5px] text-ink shadow-pop hairline toast-in sm:w-auto" role="status">
               <KeyRound size={13} className="shrink-0 text-ink-2" />
@@ -390,7 +437,50 @@ export function Stage() {
               </button>
             </div>
           )}
-          {navigatedAway && (
+          {frozenFrom && review.mode === "frozen" && !navigatedAway && frameReady && (
+            <div role="status" className="flex max-w-[calc(100vw-32px)] items-center gap-2 rounded-lg glass px-3 py-2 text-[12.5px] text-ink shadow-pop hairline toast-in">
+              <Snowflake size={13} className="shrink-0 text-blue" />
+              <span className="min-w-0 truncate">
+                Frozen version of “{review.title}”
+              </span>
+              <span className="text-ink-3">·</span>
+              <Button size="sm" variant="ghost" onClick={backToLive} className="shrink-0">
+                <Sun size={13} /> Back to the live site
+              </Button>
+            </div>
+          )}
+          {navigatedAway && autoStop?.kind === "offsite" && (
+            <div role="status" className="flex max-w-[calc(100vw-32px)] flex-wrap items-center gap-2 rounded-lg glass-dark px-3 py-2 text-[12.5px] text-white shadow-pop toast-in">
+              <span className="min-w-0 max-w-[440px]">
+                You&apos;ve left {hostOf(home?.url ?? "")} — Auto pages only adds pages on {hostOf(home?.url ?? "")}. Now on <span className="mono">{placeOf(navigatedAway)}</span>.
+              </span>
+              <Button size="sm" variant="ghost" className="!text-white hover:!bg-white/10" onClick={backToSite}>
+                <ArrowLeft size={13} /> Back
+              </Button>
+              {autoStop.page && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    rememberSiteForBack();
+                    openReviewed(router, autoStop.page!.id, true, review.id);
+                  }}
+                >
+                  <ExternalLink size={13} /> Open “{autoStop.page.title}”
+                </Button>
+              )}
+            </div>
+          )}
+          {navigatedAway && autoStop?.kind === "frozen-live" && (
+            <div role="status" className="flex max-w-[calc(100vw-32px)] flex-wrap items-center gap-2 rounded-lg glass-dark px-3 py-2 text-[12.5px] text-white shadow-pop toast-in">
+              <Snowflake size={13} className="shrink-0 text-white/70" />
+              <span className="min-w-0 max-w-[400px]">“{autoStop.page.title}” is frozen in Redline — its comments are on the frozen version.</span>
+              <Button size="sm" variant="secondary" onClick={showFrozen}>
+                Show frozen version
+              </Button>
+            </div>
+          )}
+          {navigatedAway && !autoStop && (
             <div className="flex items-center gap-2 rounded-lg glass-dark px-3 py-2 text-[12.5px] text-white shadow-pop toast-in">
               <span className="max-w-[320px] truncate">
                 You&apos;ve left the reviewed page — now on <span className="mono">{placeOf(navigatedAway)}</span>. Comments are hidden.
@@ -398,9 +488,15 @@ export function Stage() {
               <Button size="sm" variant="ghost" className="!text-white hover:!bg-white/10" onClick={() => window.dispatchEvent(new CustomEvent("redline:reload"))}>
                 <ArrowLeft size={13} /> Back
               </Button>
-              <Button size="sm" variant="secondary" onClick={reviewThisPage}>
-                <ExternalLink size={13} /> Review this page
-              </Button>
+              {existingAway ? (
+                <Button size="sm" variant="secondary" onClick={() => openReviewed(router, existingAway.id, true, review.id)}>
+                  <ExternalLink size={13} /> Open “{existingAway.title}”
+                </Button>
+              ) : (
+                <Button size="sm" variant="secondary" onClick={reviewThisPage}>
+                  <ExternalLink size={13} /> Review this page
+                </Button>
+              )}
             </div>
           )}
           {frameError && (

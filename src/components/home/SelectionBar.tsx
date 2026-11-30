@@ -1,9 +1,10 @@
 "use client";
 
-import { forwardRef, type ReactNode } from "react";
-import { Folder as FolderIcon, FolderInput, Globe, Trash2, X } from "lucide-react";
+import { forwardRef, useEffect, useState, type ReactNode } from "react";
+import { Folder as FolderIcon, FolderInput, Globe, Merge, Trash2, X } from "lucide-react";
 import { Button, Dialog, DialogContent, IconButton } from "@/components/ui/primitives";
 import type { PublicReview } from "@/lib/review";
+import { api } from "@/lib/api";
 import { itemsLabel, pagesLabel } from "./selection";
 
 /**
@@ -46,6 +47,7 @@ export function SelectionBar({
   canDelete,
   onMoveToFolder,
   onMoveToProject,
+  onMerge,
   onDelete,
   onClear,
 }: {
@@ -56,6 +58,8 @@ export function SelectionBar({
   canDelete: boolean;
   onMoveToFolder: () => void;
   onMoveToProject: () => void;
+  /** "Merge pages…" — given when two or more pages (and no folders) are selected and the caller may merge them */
+  onMerge?: () => void;
   onDelete: () => void;
   onClear: () => void;
 }) {
@@ -70,7 +74,7 @@ export function SelectionBar({
       <span className="num px-2 text-[13px] font-medium text-ink max-sm:flex-1" aria-live="polite">
         {itemsLabel(folders, pages)} selected
       </span>
-      {(canMove || canDelete) && (
+      {(canMove || canDelete || onMerge) && (
         <div className="flex items-center gap-1 before:mx-0.5 before:h-4 before:w-px before:bg-line max-sm:order-last max-sm:basis-full max-sm:justify-between max-sm:border-t max-sm:border-line max-sm:pt-1 max-sm:before:hidden">
           {canMove && canMoveToFolder && (
             <Button variant="ghost" size="sm" onClick={onMoveToFolder}>
@@ -80,6 +84,11 @@ export function SelectionBar({
           {canMove && folders === 0 && (
             <Button variant="ghost" size="sm" onClick={onMoveToProject}>
               <FolderInput size={13} /> Move to project…
+            </Button>
+          )}
+          {onMerge && (
+            <Button variant="ghost" size="sm" onClick={onMerge}>
+              <Merge size={13} /> Merge pages…
             </Button>
           )}
           {canDelete && (
@@ -101,13 +110,73 @@ export function SelectionBar({
  * any, an editor their own) are deleted; the dialog says when that is fewer
  * than were selected, rather than failing on the others one by one.
  */
-export function DeletePagesDialog({ selected, deletable, onClose, onDelete }: { selected: number; deletable: PublicReview[]; onClose: () => void; onDelete: (ids: string[]) => void }) {
+/** What happens to the saved states (tabs) of pages being deleted: separate pages (the default) or deleted with them. */
+export type StatesChoice = "keep" | "delete";
+
+/**
+ * Confirm deleting pages. A page with saved states (tabs) never takes them
+ * along unasked: they stay as separate pages, exactly where they are, with
+ * everything on them — or, picked here, go with it (said with their counts).
+ */
+export function DeletePagesDialog({
+  selected,
+  deletable,
+  statesOf,
+  mayDelete,
+  onClose,
+  onDelete,
+}: {
+  selected: number;
+  deletable: PublicReview[];
+  /** the saved states of a page */
+  statesOf?: (id: string) => readonly PublicReview[] | undefined;
+  /** may this person delete that review (admins, or whoever made it) */
+  mayDelete?: (r: PublicReview) => boolean;
+  onClose: () => void;
+  onDelete: (ids: string[], states: StatesChoice) => void;
+}) {
   const n = deletable.length;
+  const tabs = deletable.flatMap((r) => statesOf?.(r.id) ?? []);
+  const [choice, setChoice] = useState<StatesChoice>("keep");
+  const [comments, setComments] = useState<number | null>(null);
+  // what "Delete them too" takes with it, counted once as the dialog opens
+  const tabIds = tabs.map((t) => t.id).join(",");
+  useEffect(() => {
+    if (!tabIds) return;
+    let off = false;
+    void Promise.all(tabIds.split(",").map((tid) => api.listComments(tid).then((x) => x.comments.length).catch(() => 0))).then((c) => {
+      if (!off) setComments(c.reduce((a, b) => a + b, 0));
+    });
+    return () => {
+      off = true;
+    };
+  }, [tabIds]);
+  const allMine = tabs.every((t) => mayDelete?.(t) ?? false);
   const title = n === 1 ? `Delete “${deletable[0].title}” and all its comments?` : `Delete ${pagesLabel(n)} and all their comments?`;
   const partial = n < selected ? `${n} of ${selected} can be deleted (you didn't create the others). ` : "";
+  const statesWord = `${tabs.length} saved state${tabs.length === 1 ? "" : "s"}`;
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent title={title} description={`${partial}This can't be undone.`} width={420}>
+      <DialogContent title={title} description={`${partial}This can't be undone.`} width={440}>
+        {tabs.length > 0 && (
+          <fieldset className="mt-1 flex flex-col gap-1.5" aria-label="Its saved states">
+            <legend className="mb-1 text-[12px] text-ink-2">{n === 1 ? `It has ${statesWord} (tabs).` : `They have ${statesWord} (tabs).`}</legend>
+            <label className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-1.5 text-[12.5px] text-ink hairline">
+              <input type="radio" name="states" className="mt-0.5" checked={choice === "keep"} onChange={() => setChoice("keep")} />
+              <span>
+                Keep {n === 1 ? "its" : "their"} {statesWord} as separate pages
+                <span className="block text-[11.5px] text-ink-3">With their comments, where they are now.</span>
+              </span>
+            </label>
+            <label className={`flex items-start gap-2 rounded-md px-2 py-1.5 text-[12.5px] hairline ${allMine ? "cursor-pointer text-ink" : "text-ink-3"}`}>
+              <input type="radio" name="states" className="mt-0.5" disabled={!allMine} checked={choice === "delete"} onChange={() => setChoice("delete")} />
+              <span>
+                Delete them too ({comments === null ? "…" : `${comments} comment${comments === 1 ? "" : "s"}`})
+                {!allMine && <span className="block text-[11.5px]">Some were saved by someone else — only a project admin can delete those.</span>}
+              </span>
+            </label>
+          </fieldset>
+        )}
         <div className="mt-2 flex justify-end gap-2">
           <Button variant="secondary" onClick={onClose}>
             Cancel
@@ -117,7 +186,10 @@ export function DeletePagesDialog({ selected, deletable, onClose, onDelete }: { 
             disabled={n === 0}
             onClick={() => {
               // the project page removes the cards at once and reports failures in its error line
-              onDelete(deletable.map((r) => r.id));
+              onDelete(
+                deletable.map((r) => r.id),
+                choice,
+              );
               onClose();
             }}
           >

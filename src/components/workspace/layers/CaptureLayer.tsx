@@ -4,7 +4,8 @@ import { useRef, useState } from "react";
 import { useStore } from "@/lib/store";
 import { frame } from "@/lib/frame/controller";
 import { inspect, pageRect, pathLabel, type Rect } from "@/lib/frame/dom";
-import { RealtimeContext } from "../Workspace";
+import { RealtimeContext } from "@/lib/realtime";
+import { pageInFrame } from "@/lib/pages/session";
 import { PageLayer } from "./PageLayer";
 import type { StageGeom } from "../Stage";
 
@@ -94,9 +95,10 @@ export function CaptureLayer({ geom }: { geom: StageGeom }) {
     const py = region ? region.y : y;
     const a = frame().anchorFor(region ? region.x + region.w / 2 : x, region ? region.y + region.h / 2 : y, region, start.deep);
     set({
-      draft: { px, py, region, selector: a.selector, fx: region ? 0 : a.fx, fy: region ? 0 : a.fy, element_label: a.element_label ?? null },
+      draft: { px, py, region, selector: a.selector, fx: region ? 0 : a.fx, fy: region ? 0 : a.fy, element_label: a.element_label ?? null, page: pageInFrame() ?? undefined },
       activeThread: null,
     });
+    hoverTabHint();
   }
 
   const cursor = mode === "comment" ? "crosshair" : "default";
@@ -125,4 +127,24 @@ export function CaptureLayer({ geom }: { geom: StageGeom }) {
       />
     </>
   );
+}
+
+const HINT_KEY = "redline:hint:hover-tab";
+
+/**
+ * Commenting on a held hover (H): once, say that the hover can be kept for
+ * everyone — a comment on a locked menu shows to others only while someone
+ * holds that hover again, a saved state (⇧P) shows it always.
+ */
+function hoverTabHint() {
+  const st = useStore.getState();
+  const r = st.review;
+  if (!st.hoverLocked || !r || r.mode === "upload" || r.kind === "state" || st.viewOnly) return;
+  try {
+    if (localStorage.getItem(HINT_KEY)) return;
+    localStorage.setItem(HINT_KEY, "1");
+  } catch {
+    return;
+  }
+  st.toast("Press ⇧P to save this hover as a tab so others see it.", "info", { label: "Save as a tab", onClick: () => window.dispatchEvent(new CustomEvent("redline:capture-state")) });
 }

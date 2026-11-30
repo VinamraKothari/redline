@@ -31,7 +31,7 @@ export const GET = guarded(async (req: NextRequest) => {
     }),
   );
 
-  const threads = agentThreads(requestOrigin(req), withComments, folders).filter((t) => status === "all" || t.status === status);
+  const threads = agentThreads(requestOrigin(req), withComments, folders, reviews).filter((t) => status === "all" || t.status === status);
   return Response.json(
     {
       project: { id: project.id, name: project.name },
