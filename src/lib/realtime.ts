@@ -42,6 +42,15 @@ export const RealtimeContext = { current: null as RealtimeHandle | null };
 const current = (reviewId: string) => useStore.getState().review?.id === reviewId;
 
 /**
+ * Whether the tab is out of sight (another tab in front, window minimised,
+ * screen locked). Background refreshes wait while it is: every one of them is
+ * a serverless function call, and a forgotten tab used to keep them going all
+ * night. Pushed changes still arrive meanwhile, and the tab refreshes the
+ * moment it is back in view — what's on screen is never older than before.
+ */
+const hidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
+
+/**
  * Starts syncing. Realtime needs a Supabase session on this browser (which
  * e2e test users don't have), so the decision is made once the session is
  * known; until then the handle is a no-op.
@@ -75,8 +84,16 @@ export function startRealtime(reviewId: string): RealtimeHandle {
 
 function startPolling(reviewId: string): RealtimeHandle {
   let alive = true;
+  let timer = 0;
+  let paused = false;
   const tick = async () => {
+    timer = 0;
     if (!alive) return;
+    // out of sight: wait for the tab to come back (onVisible) instead of asking the server
+    if (hidden()) {
+      paused = true;
+      return;
+    }
     try {
       const [{ comments }, { shapes }, copy] = await Promise.all([api.listComments(reviewId), api.listShapes(reviewId), listTextEdits(reviewId)]);
       if (alive && current(reviewId)) {
@@ -87,10 +104,24 @@ function startPolling(reviewId: string): RealtimeHandle {
     } catch {
       /* offline */
     }
-    if (alive) setTimeout(tick, 4000);
+    if (alive) timer = window.setTimeout(tick, 4000);
   };
-  setTimeout(tick, 4000);
-  return { stop: () => (alive = false), track: () => {}, announceReview: () => {} };
+  const onVisible = () => {
+    if (!alive || hidden() || !paused) return;
+    paused = false;
+    void tick();
+  };
+  document.addEventListener("visibilitychange", onVisible);
+  timer = window.setTimeout(tick, 4000);
+  return {
+    stop: () => {
+      alive = false;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    },
+    track: () => {},
+    announceReview: () => {},
+  };
 }
 
 function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
@@ -185,7 +216,19 @@ function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
       /* ignore */
     }
   }
-  const reconcile = setInterval(sync, 30_000);
+  // the backstop round waits while the tab is out of sight (the change feed keeps it current meanwhile)
+  // and runs as soon as the tab is back in view, if one was skipped
+  let skipped = false;
+  const reconcile = setInterval(() => {
+    if (hidden()) skipped = true;
+    else void sync();
+  }, 30_000);
+  const onVisible = () => {
+    if (hidden() || !skipped) return;
+    skipped = false;
+    void sync();
+  };
+  document.addEventListener("visibilitychange", onVisible);
 
   let lastCursor = 0;
   let pending: { x: number | null; y: number | null } | null = null;
@@ -203,6 +246,7 @@ function startLive(sb: SupabaseClient, reviewId: string): RealtimeHandle {
   return {
     stop: () => {
       clearInterval(reconcile);
+      document.removeEventListener("visibilitychange", onVisible);
       clearTimeout(flushTimer);
       sb.removeChannel(channel);
     },
@@ -333,6 +377,8 @@ export function startProjectChannel(projectId: string, onChange: () => void, eve
     if (ms === null) return;
     timer = window.setTimeout(() => {
       if (stopped) return;
+      // out of sight: no round now — `visible` below refreshes and reschedules when the tab is back
+      if (hidden()) return;
       onChange();
       schedule();
     }, ms);

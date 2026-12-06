@@ -66,10 +66,29 @@ const NOISE_PATHS = /(cookieconsent|cookie-consent|cookiebanner|cookie-banner|co
 function isNoise(url: string): boolean {
   try {
     const u = new URL(url);
-    return NOISE_HOSTS.test(u.hostname) || NOISE_PATHS.test(u.pathname);
+    return NOISE_HOSTS.test(u.hostname) || NOISE_PATHS.test(u.pathname) || isTracker(u);
   } catch {
     return false;
   }
+}
+
+/**
+ * Analytics and ad-measurement beacons: they draw nothing on the page, but
+ * each one runs script and keeps the network busy, so the browser waits
+ * longer for `networkidle2` and burns server CPU meanwhile (CPU time is
+ * what the host bills previews by). Only measurement endpoints are listed:
+ * anything that can put something on screen — tag managers, A/B testing
+ * tools, ad slots, social embeds, fonts — still loads.
+ */
+const TRACKER_HOSTS =
+  /(^|\.)(google-analytics\.com|analytics\.google\.com|stats\.g\.doubleclick\.net|googleadservices\.com|clarity\.ms|bat\.bing\.com|analytics\.tiktok\.com|ct\.pinterest\.com|snap\.licdn\.com|px\.ads\.linkedin\.com|sc-static\.net|tr\.snapchat\.com|static\.ads-twitter\.com|analytics\.twitter\.com|cdn\.segment\.com|api\.segment\.io|cdn\.mxpnl\.com|api-js\.mixpanel\.com|cdn\.amplitude\.com|api2?\.amplitude\.com|heapanalytics\.com|fullstory\.com|mouseflow\.com|luckyorange\.(com|net)|js-agent\.newrelic\.com|bam(-cell)?\.nr-data\.net|monorail-edge\.shopifysvc\.com|plausible\.io|cdn\.usefathom\.com|static\.cloudflareinsights\.com)$/i;
+
+function isTracker(u: URL): boolean {
+  if (TRACKER_HOSTS.test(u.hostname)) return true;
+  // the Meta pixel (its script and its beacon) — not the rest of facebook.net, which also serves embeds
+  if (/(^|\.)connect\.facebook\.net$/i.test(u.hostname) && /\/(fbevents\.js|signals\/)/i.test(u.pathname)) return true;
+  if (/(^|\.)facebook\.com$/i.test(u.hostname) && u.pathname === "/tr") return true;
+  return false;
 }
 
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 Redline/1.0 (+design review preview)";
