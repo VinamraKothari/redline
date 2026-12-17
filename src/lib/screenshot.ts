@@ -1,5 +1,6 @@
-import puppeteer, { type Browser, type CookieParam } from "puppeteer-core";
+import puppeteer, { type Browser, type CookieParam, type HTTPRequest, type Page } from "puppeteer-core";
 import { fetchableUrl } from "./proxy/hosts";
+import { hasSiteHeaders, siteHeadersFor } from "./proxy/site-headers";
 import type { SiteCookie } from "./types";
 
 /**
@@ -91,6 +92,19 @@ function isTracker(u: URL): boolean {
   return false;
 }
 
+/** Continue an intercepted request, adding the site's access header only for exactly its host (each redirect hop is its own request; never setExtraHTTPHeaders, which sends to every host). */
+export function proceed(r: HTTPRequest): void {
+  const extra = siteHeadersFor(r.url());
+  (extra ? r.continue({ headers: { ...r.headers(), ...extra } }) : r.continue()).catch(() => {});
+}
+
+/** Stored pages load the site's assets too: intercept only when REDLINE_SITE_HEADERS is set. */
+export async function interceptForSiteHeaders(page: Page): Promise<void> {
+  if (!hasSiteHeaders()) return;
+  await page.setRequestInterception(true);
+  page.on("request", proceed);
+}
+
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 Redline/1.0 (+design review preview)";
 export const NAV_TIMEOUT = 15_000;
 const TOTAL_TIMEOUT = 40_000;
@@ -136,6 +150,7 @@ export async function screenshotPage(opts: ShotOptions): Promise<Shot> {
     await page.setUserAgent(UA);
     page.on("dialog", (d) => d.dismiss().catch(() => {}));
     if (opts.html != null) {
+      await interceptForSiteHeaders(page);
       await page.setContent(opts.html, { waitUntil: "load", timeout: NAV_TIMEOUT }).catch(() => {});
     } else if (opts.url) {
       if (!fetchableUrl(opts.url)) throw new Error("That address can't be rendered.");
@@ -149,7 +164,7 @@ export async function screenshotPage(opts: ShotOptions): Promise<Shot> {
         const u = r.url();
         if (u.startsWith("data:") || u.startsWith("blob:")) return void r.continue().catch(() => {});
         if (!fetchableUrl(u) || (r.resourceType() !== "document" && isNoise(u))) return void r.abort().catch(() => {});
-        r.continue().catch(() => {});
+        proceed(r);
       });
       // a slow page is still worth a picture; an unreachable one is not
       await page.goto(opts.url, { waitUntil: "networkidle2", timeout: NAV_TIMEOUT }).catch((e: Error) => {

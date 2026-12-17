@@ -5,6 +5,7 @@ import { PROXY_TARGET_HEADER, SITE_COOKIE } from "@/lib/proxy/site-cookie";
 import type { CookieJar } from "@/lib/proxy/cookies";
 import { loadJar, saveJar } from "@/lib/proxy/sessions";
 import { currentUser } from "@/lib/auth/server";
+import { siteHeadersFor } from "@/lib/proxy/site-headers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -123,10 +124,10 @@ async function fetchThrough(req: NextRequest, u: URL, target: string, jar: Cooki
   // Cookies the page set itself through document.cookie arrive with the
   // request on our origin; forward the site's own, never Redline's.
   const browserCookies = req.headers.get("cookie");
-  // once cookies went upstream the answer may be personal: never cache it at the edge
+  // once cookies (or a site's access header) went upstream the answer may be personal: never cache it at the edge
   let sentCookies = false;
 
-  /** Request headers for one hop: the jar's cookies for that URL and, for writes, an Origin the site's CSRF check accepts. */
+  /** Request headers for one hop: the jar's cookies for that URL, for writes an Origin the site's CSRF check accepts, and the site's access header for exactly its host (REDLINE_SITE_HEADERS). */
   const headersFor = (cur: URL): Record<string, string> => {
     const h = { ...baseHeaders };
     if (method === "GET" || method === "HEAD") {
@@ -140,6 +141,11 @@ async function fetchThrough(req: NextRequest, u: URL, target: string, jar: Cooki
     const cookie = jar.headerFor(cur, browserCookies);
     if (cookie) {
       h.cookie = cookie;
+      sentCookies = true;
+    }
+    const extra = siteHeadersFor(cur);
+    if (extra) {
+      Object.assign(h, extra);
       sentCookies = true;
     }
     return h;

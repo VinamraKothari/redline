@@ -1,5 +1,5 @@
 import sharp from "sharp";
-import { launchBrowser, NAV_TIMEOUT } from "./screenshot";
+import { interceptForSiteHeaders, launchBrowser, NAV_TIMEOUT } from "./screenshot";
 import { PIN_SIZE, pinCentre } from "./pin";
 
 /**
@@ -109,6 +109,7 @@ export async function renderFull(input: RenderInput): Promise<FullRender> {
   try {
     const page = await browser.newPage();
     page.on("dialog", (d) => d.dismiss().catch(() => {}));
+    await interceptForSiteHeaders(page);
     await page.setContent(unproxyHtml(input.html, input.baseUrl), { waitUntil: "load", timeout: NAV_TIMEOUT }).catch(() => {});
     const waitForAssets = () =>
       page
